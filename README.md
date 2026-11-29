@@ -20,7 +20,65 @@ RunaVault is a secure, serverless password management application built using AW
 
 ## Architecture
 
-![RunaVault AWS Architecture](img/runavault-diagram.png)
+```mermaid
+flowchart LR
+    user(["User browser<br/>React SPA"])
+
+    subgraph dns["Route 53 + ACM"]
+        r53["Hosted zone<br/>A-alias records"]
+        acm["ACM certificates<br/>us-east-1 for CloudFront<br/>regional for API Gateway"]
+    end
+
+    subgraph web["Frontend hosting: example.com"]
+        cf["CloudFront<br/>HTTPS redirect, geo restriction,<br/>security headers policy"]
+        s3["S3 bucket (private)<br/>frontend/build, SSE"]
+        logs[("S3 logging bucket")]
+    end
+
+    subgraph auth["Identity: auth.example.com"]
+        up["Cognito User Pool<br/>Hosted UI, MFA (TOTP) required,<br/>groups such as Admin"]
+        idp["Cognito Identity Pool<br/>authenticated IAM role"]
+    end
+
+    kms["KMS key<br/>Encrypt / Decrypt only<br/>for the Identity Pool role"]
+
+    subgraph api["API: api.example.com"]
+        apigw["API Gateway HTTP API<br/>Cognito JWT authorizer, CORS,<br/>access logs to CloudWatch"]
+    end
+
+    subgraph lambdas["Lambda (Node.js 24, arm64) + shared layer /opt/utils.js"]
+        direction TB
+        secretsFns["Secrets<br/>create_secret, get_secret,<br/>list_secrets, edit_secret,<br/>delete_secret, share_directory"]
+        adminFns["Admin: users and groups<br/>create_user, edit_users, list_users,<br/>list_user_groups, create_group,<br/>delete_group, list_groups,<br/>add_user_to_groups,<br/>remove_user_from_groups"]
+    end
+
+    ddb[("DynamoDB RunaVault_passwords<br/>PK user_id, SK site#subdirectory<br/>GSIs on shared_with_groups and<br/>shared_with_users, PITR")]
+
+    user -. DNS .-> r53
+    user -- "1. Sign in (OIDC + MFA)" --> up
+    user -- "2. Load SPA" --> cf
+    cf -- OAC --> s3
+    cf --> logs
+    s3 --> logs
+    user -- "3. Exchange ID token for temporary AWS credentials" --> idp
+    idp -. trusts .-> up
+    user -- "4. Encrypt / decrypt secrets in the browser" --> kms
+    user -- "5. REST calls with Bearer JWT,<br/>ciphertext only" --> apigw
+    apigw -. validates JWT .-> up
+    apigw --> secretsFns
+    apigw --> adminFns
+    secretsFns -- "GetItem / Query / Put / Delete" --> ddb
+    adminFns -- "cognito-idp Admin* APIs<br/>(caller must be in Admin group)" --> up
+    acm -.-> cf
+    acm -.-> apigw
+```
+
+Plaintext secrets never leave the browser:
+
+- The SPA encrypts each secret with KMS before it calls the API.
+- Each user or group a secret is shared with gets its own copy of the ciphertext, tied to them by a KMS encryption context.
+- Lambdas only store and return ciphertext.
+- Every Lambda checks the JWT again through the shared layer.
 
 ## Features
 

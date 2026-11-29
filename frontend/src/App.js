@@ -135,10 +135,22 @@ const ChangePasswordForm = ({ accessToken, onSuccess, onCancel }) => {
   );
 };
 
+// Same rule as /^[^\s@]+@[^\s@]+\.[^\s@]+$/ without regex backtracking:
+// exactly one "@", no whitespace, and a dot strictly inside the domain.
 const validateEmail = (email) => {
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  return emailRegex.test(email);
+  if (/\s/.test(email)) return false;
+  const parts = email.split("@");
+  if (parts.length !== 2 || !parts[0]) return false;
+  return parts[1].slice(1, -1).includes(".");
 };
+
+// Renders "\n"-separated text as separate lines without index-based keys.
+const InfoAlert = ({ message, className = "alert alert-info" }) =>
+  message ? (
+    <div className={`${className} multiline-message`} role="alert">
+      {message}
+    </div>
+  ) : null;
 
 const ForgotPasswordForm = ({ onBackToLogin }) => {
   const [email, setEmail] = useState("");
@@ -248,16 +260,7 @@ const ForgotPasswordForm = ({ onBackToLogin }) => {
             {error}
           </div>
         )}
-        {message && (
-          <div className="alert alert-info" role="alert">
-            {message.split('\n').map((line, index) => (
-              <React.Fragment key={index}>
-                {line}
-                <br />
-              </React.Fragment>
-            ))}
-          </div>
-        )}
+        <InfoAlert message={message} />
 
         {step === 1 ? (
           <form onSubmit={handleRequestCode} className="login-form">
@@ -303,7 +306,135 @@ const ForgotPasswordForm = ({ onBackToLogin }) => {
   );
 };
 
-const LoginForm = ({ onSignIn, onSignOut }) => {
+const toTokens = (authResult, fallbackRefreshToken) => ({
+  id_token: authResult.IdToken,
+  access_token: authResult.AccessToken,
+  refresh_token: authResult.RefreshToken || fallbackRefreshToken
+});
+
+const MFA_CHALLENGES = new Set(["SMS_MFA", "SOFTWARE_TOKEN_MFA"]);
+
+const CHALLENGE_PROMPTS = {
+  NEW_PASSWORD_REQUIRED: "Please set a new password",
+  SMS_MFA: "Please enter the MFA code sent to your phone",
+  SOFTWARE_TOKEN_MFA: "Please enter the MFA code \nfrom your authenticator app",
+  MFA_SETUP: ""
+};
+
+const LOGIN_SUBTITLES = {
+  NEW_PASSWORD_REQUIRED: "",
+  SMS_MFA: "Enter MFA code",
+  SOFTWARE_TOKEN_MFA: "",
+  MFA_SETUP: ""
+};
+
+const SIGN_IN_ERRORS = {
+  NotAuthorizedException: "Incorrect username or password",
+  UserNotFoundException: "User does not exist",
+  PasswordResetRequiredException: "Password reset required. Please contact support",
+  InvalidParameterException: "Invalid input provided"
+};
+
+const submitButtonLabel = (challenge) => {
+  if (challenge === "NEW_PASSWORD_REQUIRED") return "Update Password";
+  if (MFA_CHALLENGES.has(challenge)) return "Verify Code";
+  return "Sign In";
+};
+
+const newPasswordErrorMessage = (error) => {
+  if (error.name === "InvalidParameterException" && error.message.includes("Cannot modify an already provided email")) {
+    return "Email is already confirmed. Please try again without modifying email";
+  }
+  return error.message || "Failed to complete new password challenge";
+};
+
+const validateLoginFields = ({ email, password, challenge, mfaCode, newPassword, confirmNewPassword, verificationCode }) => {
+  const errors = {};
+  if (!email) {
+    errors.email = "Email is required";
+  } else if (!validateEmail(email)) {
+    errors.email = "Please enter a valid email";
+  }
+  if (!password && !challenge) errors.password = "Password is required";
+  if (challenge === "SMS_MFA" && !mfaCode) errors.mfaCode = "MFA code is required";
+  if (challenge === "NEW_PASSWORD_REQUIRED") {
+    if (!newPassword) errors.newPassword = "New password is required";
+    if (!confirmNewPassword) errors.confirmNewPassword = "Confirm password is required";
+    if (newPassword !== confirmNewPassword) errors.confirmNewPassword = "Passwords do not match";
+  }
+  if (challenge === "MFA_SETUP" && verificationCode && !/^\d{6}$/.test(verificationCode)) {
+    errors.verificationCode = "Please enter a valid 6-digit code";
+  }
+  return errors;
+};
+
+const MfaSetupStep = ({ canvasRef, secretCode, copyMessage, onCopySecretCode, verificationCode, verificationError, onVerificationCodeChange }) => (
+  <div className="mb-4 text-center">
+    <h4 className="mb-3">Multi-factor <br />authentication setup</h4>
+    <div className="alert alert-info mb-3" role="alert">
+      <p className="mb-1"><strong>Step 1:</strong> Install an authenticator app<br /> on your phone:</p>
+      <ul className="text-start mb-0">
+        <li>Google Authenticator</li>
+        <li>Microsoft Authenticator</li>
+        <li>Authy</li>
+      </ul>
+    </div>
+
+    <div className="alert alert-info mb-3" role="alert">
+      <p className="mb-1"><strong>Step 2:</strong> Scan the QR code in the app:</p>
+    </div>
+
+    <div className="card mb-4">
+      <div className="card-body">
+        <div className="d-flex justify-content-center mb-3">
+          <canvas ref={canvasRef} className="qr-code-canvas"></canvas>
+        </div>
+        {secretCode && (
+          <div className="mb-3">
+            <p className="fw-bold mb-2">Or enter this code manually:</p>
+            <button
+              type="button"
+              className="secret-code"
+              onClick={onCopySecretCode}
+              title="Click to copy"
+            >
+              {secretCode}
+            </button>
+            {copyMessage && (
+              <div className="copy-message text-success">
+                {copyMessage}
+              </div>
+            )}
+            <small className="text-muted">Click on the code to copy it to clipboard</small>
+          </div>
+        )}
+      </div>
+    </div>
+
+    <div className="alert alert-info mb-3" role="alert">
+      <p className="mb-1"><strong>Step 3:</strong> Enter the 6-digit code generated <br />by the app:</p>
+    </div>
+
+    <div className="mb-3">
+      <input
+        type="text"
+        className={`input-code form-control form-control-lg text-center ${verificationError ? 'is-invalid' : ''}`}
+        placeholder="Enter 6-digit code from app"
+        aria-label="6-digit code from authenticator app"
+        value={verificationCode}
+        onChange={(e) => onVerificationCodeChange(e.target.value.replaceAll(/\D/g, '').substring(0, 6))}
+      />
+      {verificationError && (
+        <div className="invalid-feedback">{verificationError}</div>
+      )}
+    </div>
+    <button type="submit" className="btn btn-lg btn-primary w-100">
+      Verify
+    </button>
+  </div>
+);
+
+const LoginForm = ({ onSignIn }) => {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [mfaCode, setMfaCode] = useState("");
@@ -323,34 +454,33 @@ const LoginForm = ({ onSignIn, onSignOut }) => {
   });
   const fieldProps = bindFieldProps(validationErrors, setValidationErrors);
   const { darkMode } = useTheme();
-  
+
   const [secretCode, setSecretCode] = useState("");
   const [verificationCode, setVerificationCode] = useState("");
   const canvasRef = useRef(null);
-  
+
   const [copyMessage, setCopyMessage] = useState("");
 
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
 
+  const goToNextChallenge = (response, nextMessage) => {
+    setChallenge(response.ChallengeName);
+    setSession(response.Session);
+    setMessage(nextMessage);
+  };
+
   const setupMFA = async () => {
     try {
-      const associateTokenCommand = new AssociateSoftwareTokenCommand({
-        Session: session
-      });
-      
-      const response = await cognitoClient.send(associateTokenCommand);
-      
+      const response = await cognitoClient.send(new AssociateSoftwareTokenCommand({ Session: session }));
+
       if (response.SecretCode) {
         setSecretCode(response.SecretCode);
-        
         const otpauth = `otpauth://totp/RunaVault:${email}?secret=${response.SecretCode}&issuer=RunaVault`;
-        
         if (canvasRef.current) {
           await QRCode.toCanvas(canvasRef.current, otpauth, { width: 200 });
         }
-        
       }
-      
+
       if (response.Session) {
         setSession(response.Session);
       }
@@ -359,61 +489,57 @@ const LoginForm = ({ onSignIn, onSignOut }) => {
       setError(error.message || "Failed to set up MFA");
     }
   };
-  
+
+  const resetAfterMfaSetup = () => {
+    setChallenge(null);
+    setMessage("MFA setup successful! Please sign in again");
+    setTimeout(() => {
+      setEmail("");
+      setPassword("");
+      setVerificationCode("");
+      setSession(null);
+      setSecretCode("");
+      setMessage("");
+    }, 3000);
+  };
+
+  const completeMfaSetup = async (mfaSession) => {
+    try {
+      const challengeResponse = await cognitoClient.send(new RespondToAuthChallengeCommand({
+        ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
+        ChallengeName: "MFA_SETUP",
+        Session: mfaSession,
+        ChallengeResponses: {
+          USERNAME: email,
+          ANSWER: verificationCode
+        }
+      }));
+
+      if (challengeResponse.AuthenticationResult) {
+        await onSignIn(toTokens(challengeResponse.AuthenticationResult), setError);
+        setVerificationCode("");
+        setSecretCode("");
+        setChallenge(null);
+      } else if (challengeResponse.ChallengeName) {
+        goToNextChallenge(challengeResponse, `MFA setup successful. Next challenge: ${challengeResponse.ChallengeName}`);
+      } else {
+        resetAfterMfaSetup();
+      }
+    } catch (error) {
+      console.error("Error completing MFA setup:", error);
+      setError(error.message || "Failed to complete MFA setup");
+    }
+  };
+
   const verifyMfaToken = async () => {
     try {
-      const verifyCommand = new VerifySoftwareTokenCommand({
+      const response = await cognitoClient.send(new VerifySoftwareTokenCommand({
         Session: session,
         UserCode: verificationCode
-      });
-      
-      const response = await cognitoClient.send(verifyCommand);
-      
+      }));
+
       if (response.Status === 'SUCCESS') {
-        const challengeCommand = new RespondToAuthChallengeCommand({
-          ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
-          ChallengeName: "MFA_SETUP",
-          Session: response.Session,
-          ChallengeResponses: {
-            USERNAME: email,
-            ANSWER: verificationCode
-          }
-        });
-        
-        try {
-          const challengeResponse = await cognitoClient.send(challengeCommand);
-          
-          if (challengeResponse.AuthenticationResult) {
-            const tokens = {
-              id_token: challengeResponse.AuthenticationResult.IdToken,
-              access_token: challengeResponse.AuthenticationResult.AccessToken,
-              refresh_token: challengeResponse.AuthenticationResult.RefreshToken
-            };
-            await onSignIn(tokens, setError);
-            
-            setVerificationCode("");
-            setSecretCode("");
-            setChallenge(null);
-          } else if (challengeResponse.ChallengeName) {
-            setChallenge(challengeResponse.ChallengeName);
-            setSession(challengeResponse.Session);
-            setMessage(`MFA setup successful. Next challenge: ${challengeResponse.ChallengeName}`);
-          } else {
-            setChallenge(null);
-            setMessage("MFA setup successful! Please sign in again");
-            setTimeout(() => {
-              setEmail("");
-              setPassword("");
-              setVerificationCode("");
-              setSession(null);
-              setSecretCode("");
-              setMessage("");
-            }, 3000);
-          }
-        } catch (error) {
-          console.error("Error completing MFA setup:", error);
-          setError(error.message || "Failed to complete MFA setup");
-        }
+        await completeMfaSetup(response.Session);
       } else {
         setError("Failed to verify MFA code. Please try again");
       }
@@ -430,16 +556,14 @@ const LoginForm = ({ onSignIn, onSignOut }) => {
   }, [challenge, secretCode, session]);
 
   const copySecretCode = async () => {
-    if (secretCode) {
-      try {
-        await copyToClipboard(secretCode);
-
-        setCopyMessage("Code copied to clipboard!");
-        setTimeout(() => setCopyMessage(""), 3000);
-      } catch (err) {
-        console.error("Failed to copy code: ", err);
-        setError("Failed to copy code to clipboard");
-      }
+    if (!secretCode) return;
+    try {
+      await copyToClipboard(secretCode);
+      setCopyMessage("Code copied to clipboard!");
+      setTimeout(() => setCopyMessage(""), 3000);
+    } catch (err) {
+      console.error("Failed to copy code: ", err);
+      setError("Failed to copy code to clipboard");
     }
   };
 
@@ -448,29 +572,92 @@ const LoginForm = ({ onSignIn, onSignOut }) => {
   }
 
   const validateForm = () => {
-    const errors = {};
-    if (!email) {
-      errors.email = "Email is required";
-    } else if (!validateEmail(email)) {
-      errors.email = "Please enter a valid email";
-    }
-    if (!password && !challenge) errors.password = "Password is required";
-    if (challenge === "SMS_MFA" && !mfaCode) errors.mfaCode = "MFA code is required";
-    if (challenge === "NEW_PASSWORD_REQUIRED") {
-      if (!newPassword) errors.newPassword = "New password is required";
-      if (!confirmNewPassword) errors.confirmNewPassword = "Confirm password is required";
-      if (newPassword !== confirmNewPassword) errors.confirmNewPassword = "Passwords do not match";
-    }
-    if (challenge === "MFA_SETUP" && verificationCode) {
-      if (!verificationCode) {
-        errors.verificationCode = "Verification code is required";
-      } else if (!/^\d{6}$/.test(verificationCode)) {
-        errors.verificationCode = "Please enter a valid 6-digit code";
-      }
-    }
-    
+    const errors = validateLoginFields({
+      email, password, challenge, mfaCode, newPassword, confirmNewPassword, verificationCode
+    });
     setValidationErrors(errors);
     return Object.keys(errors).length === 0;
+  };
+
+  const respondToNewPasswordChallenge = async () => {
+    if (newPassword !== confirmNewPassword) {
+      setError("New passwords do not match");
+      return;
+    }
+
+    try {
+      const challengeResponse = await cognitoClient.send(new RespondToAuthChallengeCommand({
+        ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
+        ChallengeName: "NEW_PASSWORD_REQUIRED",
+        Session: session,
+        ChallengeResponses: {
+          USERNAME: email,
+          NEW_PASSWORD: newPassword
+        }
+      }));
+
+      if (challengeResponse.ChallengeName) {
+        const nextMessage = challengeResponse.ChallengeName === "MFA_SETUP"
+          ? "Please set up MFA authentication"
+          : `Next challenge: ${challengeResponse.ChallengeName}`;
+        goToNextChallenge(challengeResponse, nextMessage);
+      } else if (challengeResponse.AuthenticationResult) {
+        await onSignIn(toTokens(challengeResponse.AuthenticationResult), setError);
+        setChallenge(null);
+        setNewPassword("");
+        setConfirmNewPassword("");
+      } else {
+        setError("Failed to complete new password challenge");
+      }
+    } catch (error) {
+      console.error("New password challenge error:", error.name);
+      setError(newPasswordErrorMessage(error));
+    }
+  };
+
+  const respondToMfaChallenge = async () => {
+    const codeField = challenge === "SMS_MFA" ? "SMS_MFA_CODE" : "SOFTWARE_TOKEN_MFA_CODE";
+    const challengeResponse = await cognitoClient.send(new RespondToAuthChallengeCommand({
+      ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
+      ChallengeName: challenge,
+      ChallengeResponses: {
+        USERNAME: email,
+        [codeField]: mfaCode,
+      },
+      Session: session,
+    }));
+
+    if (challengeResponse.AuthenticationResult) {
+      await onSignIn(toTokens(challengeResponse.AuthenticationResult), setError);
+      setChallenge(null);
+      setMfaCode("");
+    } else if (challengeResponse.ChallengeName) {
+      goToNextChallenge(challengeResponse, `Next challenge: ${challengeResponse.ChallengeName}`);
+    } else {
+      setError("Invalid MFA code");
+    }
+  };
+
+  const signInWithPassword = async () => {
+    const response = await cognitoClient.send(new InitiateAuthCommand({
+      AuthFlow: "USER_PASSWORD_AUTH",
+      ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
+      AuthParameters: {
+        USERNAME: email,
+        PASSWORD: password,
+      },
+    }));
+
+    if (response.ChallengeName) {
+      goToNextChallenge(
+        response,
+        CHALLENGE_PROMPTS[response.ChallengeName] ?? `Unsupported challenge: ${response.ChallengeName}`
+      );
+    } else if (response.AuthenticationResult) {
+      await onSignIn(toTokens(response.AuthenticationResult), setError);
+    } else {
+      setError("Unexpected response from Cognito");
+    }
   };
 
   const handleSubmit = async (e) => {
@@ -484,135 +671,19 @@ const LoginForm = ({ onSignIn, onSignOut }) => {
       if (challenge === "MFA_SETUP" && verificationCode) {
         await verifyMfaToken();
       } else if (challenge === "NEW_PASSWORD_REQUIRED") {
-        if (newPassword !== confirmNewPassword) {
-          setError("New passwords do not match");
-          return;
-        }
-
-        try {
-          const challengeCommand = new RespondToAuthChallengeCommand({
-            ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
-            ChallengeName: "NEW_PASSWORD_REQUIRED",
-            Session: session,
-            ChallengeResponses: {
-              USERNAME: email,
-              NEW_PASSWORD: newPassword
-            }
-          });
-          
-          const challengeResponse = await cognitoClient.send(challengeCommand);
-          console.log("Challenge Response:", challengeResponse);
-
-          if (challengeResponse.ChallengeName) {
-            setChallenge(challengeResponse.ChallengeName);
-            setSession(challengeResponse.Session);
-            setMessage(
-              challengeResponse.ChallengeName === "MFA_SETUP"
-                ? "Please set up MFA authentication"
-                : `Next challenge: ${challengeResponse.ChallengeName}`
-            );
-          } else if (challengeResponse.AuthenticationResult) {
-            const tokens = {
-              id_token: challengeResponse.AuthenticationResult.IdToken,
-              access_token: challengeResponse.AuthenticationResult.AccessToken,
-              refresh_token: challengeResponse.AuthenticationResult.RefreshToken
-            };
-            await onSignIn(tokens, setError);
-            setChallenge(null);
-            setNewPassword("");
-            setConfirmNewPassword("");
-          } else {
-            setError("Failed to complete new password challenge");
-          }
-        } catch (error) {
-          console.error("New password challenge error:", error);
-          if (error.name === "InvalidParameterException" && error.message.includes("Cannot modify an already provided email")) {
-            setError("Email is already confirmed. Please try again without modifying email");
-          } else {
-            setError(error.message || "Failed to complete new password challenge");
-          }
-        }
-      } else if (challenge === "SMS_MFA" || challenge === "SOFTWARE_TOKEN_MFA") {
-        const challengeCommand = new RespondToAuthChallengeCommand({
-          ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
-          ChallengeName: challenge,
-          ChallengeResponses: {
-            USERNAME: email,
-            [challenge === "SMS_MFA" ? "SMS_MFA_CODE" : "SOFTWARE_TOKEN_MFA_CODE"]: mfaCode,
-          },
-          Session: session,
-        });
-        const challengeResponse = await cognitoClient.send(challengeCommand);
-        console.log("MFA Challenge Response:", challengeResponse);
-
-        if (challengeResponse.AuthenticationResult) {
-          const tokens = {
-            id_token: challengeResponse.AuthenticationResult.IdToken,
-            access_token: challengeResponse.AuthenticationResult.AccessToken,
-            refresh_token: challengeResponse.AuthenticationResult.RefreshToken
-          };
-          await onSignIn(tokens, setError);
-          setChallenge(null);
-          setMfaCode("");
-        } else if (challengeResponse.ChallengeName) {
-          setChallenge(challengeResponse.ChallengeName);
-          setSession(challengeResponse.Session);
-          setMessage(`Next challenge: ${challengeResponse.ChallengeName}`);
-        } else {
-          setError("Invalid MFA code");
-        }
+        await respondToNewPasswordChallenge();
+      } else if (MFA_CHALLENGES.has(challenge)) {
+        await respondToMfaChallenge();
       } else {
-        const command = new InitiateAuthCommand({
-          AuthFlow: "USER_PASSWORD_AUTH",
-          ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
-          AuthParameters: {
-            USERNAME: email,
-            PASSWORD: password,
-          },
-        });
-        const response = await cognitoClient.send(command);
-        console.log("Cognito Response:", response);
-
-        if (response.ChallengeName) {
-          setChallenge(response.ChallengeName);
-          setSession(response.Session);
-          setMessage(
-            response.ChallengeName === "NEW_PASSWORD_REQUIRED"
-              ? "Please set a new password"
-              : response.ChallengeName === "SMS_MFA"
-              ? "Please enter the MFA code sent to your phone"
-              : response.ChallengeName === "SOFTWARE_TOKEN_MFA"
-              ? "Please enter the MFA code \nfrom your authenticator app"
-              : response.ChallengeName === "MFA_SETUP"
-              ? ""
-              : `Unsupported challenge: ${response.ChallengeName}`
-          );
-        } else if (response.AuthenticationResult) {
-          const tokens = {
-            id_token: response.AuthenticationResult.IdToken,
-            access_token: response.AuthenticationResult.AccessToken,
-            refresh_token: response.AuthenticationResult.RefreshToken
-          };
-          await onSignIn(tokens, setError);
-        } else {
-          setError("Unexpected response from Cognito");
-        }
+        await signInWithPassword();
       }
     } catch (err) {
-      console.error("Authentication Error:", err);
-      if (err.name === "NotAuthorizedException") {
-        setError("Incorrect username or password");
-      } else if (err.name === "UserNotFoundException") {
-        setError("User does not exist");
-      } else if (err.name === "PasswordResetRequiredException") {
-        setError("Password reset required. Please contact support");
-      } else if (err.name === "InvalidParameterException") {
-        setError("Invalid input provided");
-      } else {
-        setError(err.message || "Failed to sign in");
-      }
+      console.error("Authentication Error:", err.name);
+      setError(SIGN_IN_ERRORS[err.name] ?? (err.message || "Failed to sign in"));
     }
   };
+
+  const showCredentials = !challenge || challenge === "NEW_PASSWORD_REQUIRED";
 
   return (
     <div className={`login-page-container ${darkMode ? 'dark-mode' : ''}`}>
@@ -620,15 +691,7 @@ const LoginForm = ({ onSignIn, onSignOut }) => {
       <div className="auth-container p-4 text-center">
         <h1 className="mb-3 logo-header">RunaVault</h1>
         <p className="mb-4">
-          {challenge === "NEW_PASSWORD_REQUIRED"
-            ? ""
-            : challenge === "SMS_MFA"
-            ? "Enter MFA code"
-            : challenge === "SOFTWARE_TOKEN_MFA"
-            ? ""
-            : challenge === "MFA_SETUP"
-            ? ""
-            : "Please sign in to continue"}
+          {LOGIN_SUBTITLES[challenge] ?? "Please sign in to continue"}
         </p>
         <form onSubmit={handleSubmit} className="login-form">
           {error && (
@@ -636,96 +699,28 @@ const LoginForm = ({ onSignIn, onSignOut }) => {
               {error}
             </div>
           )}
-          {message && (
-            <div className="alert alert-info" role="alert">
-              {message.split('\n').map((line, index) => (
-                <React.Fragment key={index}>
-                  {line}
-                  <br />
-                </React.Fragment>
-              ))}
-            </div>
-          )}
-          
+          <InfoAlert message={message} />
+
           {/* Display different forms depending on the challenge */}
           {challenge === "MFA_SETUP" ? (
-            <>
-              <div className="mb-4 text-center">
-                <h4 className="mb-3">Multi-factor <br />authentication setup</h4>
-                <div className="alert alert-info mb-3" role="alert">
-                  <p className="mb-1"><strong>Step 1:</strong> Install an authenticator app<br /> on your phone:</p>
-                  <ul className="text-start mb-0">
-                    <li>Google Authenticator</li>
-                    <li>Microsoft Authenticator</li>
-                    <li>Authy</li>
-                  </ul>
-                </div>
-                
-                <div className="alert alert-info mb-3" role="alert">
-                  <p className="mb-1"><strong>Step 2:</strong> Scan the QR code in the app:</p>
-                </div>
-                
-                <div className="card mb-4">
-                  <div className="card-body">
-                    <div className="d-flex justify-content-center mb-3">
-                      <canvas ref={canvasRef} className="qr-code-canvas"></canvas>
-                    </div>
-                    {secretCode && (
-                      <div className="mb-3">
-                        <p className="fw-bold mb-2">Or enter this code manually:</p>
-                        <p
-                          className="secret-code"
-                          onClick={() => void copySecretCode()}
-                          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); void copySecretCode(); } }}
-                          role="button"
-                          tabIndex={0}
-                          title="Click to copy"
-                        >
-                          {secretCode}
-                        </p>
-                        {copyMessage && (
-                          <div className="copy-message text-success">
-                            {copyMessage}
-                          </div>
-                        )}
-                        <small className="text-muted">Click on the code to copy it to clipboard</small>
-                      </div>
-                    )}
-                  </div>
-                </div>
-                
-                <div className="alert alert-info mb-3" role="alert">
-                  <p className="mb-1"><strong>Step 3:</strong> Enter the 6-digit code generated <br />by the app:</p>
-                </div>
-                
-                <div className="mb-3">
-                  <input
-                    type="text"
-                    className={`input-code form-control form-control-lg text-center ${validationErrors.verificationCode ? 'is-invalid' : ''}`}
-                    placeholder="Enter 6-digit code from app"
-                    value={verificationCode}
-                    onChange={(e) => {
-                      const value = e.target.value.replace(/\D/g, '').substring(0, 6);
-                      setVerificationCode(value);
-                      setValidationErrors(prev => ({...prev, verificationCode: ""}));
-                    }}
-                    autoFocus
-                  />
-                  {validationErrors.verificationCode && (
-                    <div className="invalid-feedback">{validationErrors.verificationCode}</div>
-                  )}
-                </div>
-                <button type="submit" className="btn btn-lg btn-primary w-100">
-                  Verify
-                </button>
-              </div>
-            </>
+            <MfaSetupStep
+              canvasRef={canvasRef}
+              secretCode={secretCode}
+              copyMessage={copyMessage}
+              onCopySecretCode={() => void copySecretCode()}
+              verificationCode={verificationCode}
+              verificationError={validationErrors.verificationCode}
+              onVerificationCodeChange={(value) => {
+                setVerificationCode(value);
+                setValidationErrors(prev => ({ ...prev, verificationCode: "" }));
+              }}
+            />
           ) : (
             <>
-              {(!challenge || challenge === "NEW_PASSWORD_REQUIRED") && (
+              {showCredentials && (
                 <ValidatedInput type="text" placeholder="Email" disabled={challenge === "NEW_PASSWORD_REQUIRED"} {...fieldProps("email", email, setEmail)} />
               )}
-              {(!challenge || challenge === "NEW_PASSWORD_REQUIRED") && (
+              {showCredentials && (
                 <ValidatedInput type="password" placeholder={challenge === "NEW_PASSWORD_REQUIRED" ? "Current password" : "Password"} disabled={challenge === "NEW_PASSWORD_REQUIRED"} {...fieldProps("password", password, setPassword)} />
               )}
               {challenge === "NEW_PASSWORD_REQUIRED" && (
@@ -734,16 +729,12 @@ const LoginForm = ({ onSignIn, onSignOut }) => {
                   <ValidatedInput type="password" placeholder="Confirm new password" {...fieldProps("confirmNewPassword", confirmNewPassword, setConfirmNewPassword)} />
                 </>
               )}
-              {(challenge === "SMS_MFA" || challenge === "SOFTWARE_TOKEN_MFA") && (
+              {MFA_CHALLENGES.has(challenge) && (
                 <ValidatedInput type="text" placeholder={challenge === "SMS_MFA" ? "SMS MFA code" : "Authenticator code"} {...fieldProps("mfaCode", mfaCode, setMfaCode)} />
               )}
               <div className="d-flex justify-content-center gap-3">
                 <button type="submit" className="btn btn-primary">
-                  {challenge === "NEW_PASSWORD_REQUIRED"
-                    ? "Update Password"
-                    : challenge === "SMS_MFA" || challenge === "SOFTWARE_TOKEN_MFA"
-                    ? "Verify Code"
-                    : "Sign In"}
+                  {submitButtonLabel(challenge)}
                 </button>
               </div>
               {!challenge && (
@@ -762,6 +753,198 @@ const LoginForm = ({ onSignIn, onSignOut }) => {
         </form>
       </div>
     </div>
+  );
+};
+
+const nowInSeconds = () => Math.floor(Date.now() / 1000);
+
+// Refresh five minutes before the access token actually expires.
+const isTokenExpiring = ({ tokenTimestamp, expiresIn }) =>
+  nowInSeconds() - Number.parseInt(tokenTimestamp, 10) >= Number.parseInt(expiresIn, 10) - 300;
+
+// Session saved by older versions under camelCase keys.
+const LEGACY_SESSION_KEYS = { id: "idToken", access: "accessToken", refresh: "refreshToken" };
+const SESSION_KEYS = { id: "id_token", access: "access_token", refresh: "refresh_token" };
+
+const readStoredSession = (keys) => {
+  const stored = {
+    tokens: {
+      id_token: localStorage.getItem(keys.id),
+      access_token: localStorage.getItem(keys.access),
+      refresh_token: localStorage.getItem(keys.refresh)
+    },
+    tokenTimestamp: localStorage.getItem("tokenTimestamp"),
+    expiresIn: localStorage.getItem("expiresIn")
+  };
+  const complete = Object.values(stored.tokens).every(Boolean) && stored.tokenTimestamp && stored.expiresIn;
+  return complete ? stored : null;
+};
+
+const fetchUserInfo = async (accessToken) => {
+  const userData = await cognitoClient.send(new GetUserCommand({ AccessToken: accessToken }));
+  return {
+    username: userData.Username,
+    attributes: Object.fromEntries(userData.UserAttributes.map(attr => [attr.Name, attr.Value]))
+  };
+};
+
+const refreshLegacySession = async (storedRefreshToken) => {
+  const response = await cognitoClient.send(new InitiateAuthCommand({
+    AuthFlow: "REFRESH_TOKEN_AUTH",
+    ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
+    AuthParameters: {
+      REFRESH_TOKEN: storedRefreshToken
+    }
+  }));
+  if (!response.AuthenticationResult) {
+    throw new Error('Failed to refresh token');
+  }
+
+  const newTokens = toTokens(response.AuthenticationResult, storedRefreshToken);
+  localStorage.setItem('accessToken', newTokens.access_token);
+  localStorage.setItem('idToken', newTokens.id_token);
+  if (newTokens.refresh_token) {
+    localStorage.setItem('refreshToken', newTokens.refresh_token);
+  }
+  localStorage.setItem('expiresIn', response.AuthenticationResult.ExpiresIn.toString());
+  localStorage.setItem('tokenTimestamp', nowInSeconds().toString());
+  return newTokens;
+};
+
+const isAccessTokenExpiredError = (error) =>
+  error.name === "NotAuthorizedException" && error.message.includes("Access Token has expired");
+
+const AppHeader = ({ darkMode, onToggleDarkMode, email, isAdmin, onShowUserInfo, onToggleAdminPanel, onSignOut }) => (
+  <header className="header">
+    <div className="left-side-header">
+      <h1 className="app-header-title">RunaVault</h1>
+    </div>
+    <div className="right-side-header">
+      <button
+        className="btn theme-toggle-button"
+        onClick={onToggleDarkMode}
+        title={darkMode ? "Switch to light theme" : "Switch to dark theme"}
+      >
+        <FontAwesomeIcon icon={darkMode ? faSun : faMoon} />
+      </button>
+      <button className="btn user-info" onClick={onShowUserInfo}>
+        <FontAwesomeIcon icon={faUser} className="me-2" />
+        {email || "User"}
+      </button>
+      {isAdmin && (
+        <button className="btn admin-button" onClick={onToggleAdminPanel}>
+          <FontAwesomeIcon icon={faUsersCog} className="me-2" />
+          Admin Panel
+        </button>
+      )}
+      <button className="btn logout" onClick={onSignOut}>
+        <FontAwesomeIcon icon={faSignOutAlt} className="me-2" />
+        Sign Out
+      </button>
+    </div>
+  </header>
+);
+
+const tabClass = (isActive) => `btn tab-button ${isActive ? "active" : ""} me-2`;
+
+const GroupTabs = ({ activeTab, selectedGroup, isCreatingSecret, hasSharedWithMeSecrets, userGroups, isExpanded, onToggleExpanded, onAddSecret, onSelectTab }) => (
+  <div className={`group-tabs mb-3 ${isExpanded ? 'expanded' : ''}`}>
+    {!isCreatingSecret && (
+      <button
+        className="btn add-secret-btn me-2"
+        onClick={(e) => {
+          e.stopPropagation();
+          onAddSecret();
+        }}
+        title="Add a New Password"
+      >
+        <FontAwesomeIcon icon={faPlus} />
+      </button>
+    )}
+    <button
+      className={tabClass(activeTab === "secrets" && !selectedGroup)}
+      onClick={() => onSelectTab("secrets", null)}
+    >
+      My Secrets
+    </button>
+    {hasSharedWithMeSecrets && (
+      <button
+        className={tabClass(activeTab === "shared-with-me")}
+        onClick={() => onSelectTab("shared-with-me", null)}
+      >
+        Shared with Me
+      </button>
+    )}
+    {userGroups.map(group => (
+      <button
+        key={group}
+        className={tabClass(activeTab === "secrets" && selectedGroup === group)}
+        title={`Group: ${group}`}
+        onClick={() => onSelectTab("secrets", group)}
+      >
+        {group}
+      </button>
+    ))}
+    {userGroups.length > 5 && (
+      <button
+        className="expand-button"
+        onClick={onToggleExpanded}
+        title={isExpanded ? "Collapse groups" : "Expand groups"}
+      >
+        <FontAwesomeIcon icon={isExpanded ? faChevronUp : faChevronDown} />
+      </button>
+    )}
+  </div>
+);
+
+const UserInfoPanel = ({ userInfo, userTokens, showChangePassword, onShowChangePassword, onRefreshSession }) => {
+  if (showChangePassword) {
+    return (
+      <ChangePasswordForm
+        accessToken={userTokens?.access_token}
+        idToken={userTokens?.id_token}
+        onSuccess={() => onShowChangePassword(false)}
+        onCancel={() => onShowChangePassword(false)}
+      />
+    );
+  }
+  return (
+    <div>
+      <UserInfoTab
+        user={{...userInfo, id_token: userTokens?.id_token, access_token: userTokens?.access_token, refresh_token: userTokens?.refresh_token}}
+        onRefreshSession={onRefreshSession}
+      />
+      <button
+        className="btn btn-primary mt-3"
+        onClick={() => onShowChangePassword(true)}
+      >
+        Change Password
+      </button>
+    </div>
+  );
+};
+
+const SecretsPanel = ({ userTokens, isCreatingSecret, existingTags, onSecretCreated, onOpenForm, selectedGroup, sharedWithMe, secrets, onUpdateSecretsData }) => {
+  if (isCreatingSecret) {
+    return (
+      <CreateSecretForm
+        accessToken={userTokens?.access_token}
+        idToken={userTokens?.id_token}
+        existingTags={existingTags}
+        onSecretCreated={onSecretCreated}
+        onOpenForm={onOpenForm}
+      />
+    );
+  }
+  return (
+    <SecretsTab
+      accessToken={userTokens?.access_token}
+      idToken={userTokens?.id_token}
+      group={selectedGroup}
+      mode={sharedWithMe ? "sharedWithMe" : undefined}
+      secretsData={secrets}
+      onUpdateSecretsData={onUpdateSecretsData}
+    />
   );
 };
 
@@ -785,94 +968,18 @@ function App() {
 
   useEffect(() => {
     const checkAuth = async () => {
-      const storedAccessToken = localStorage.getItem('accessToken');
-      const storedIdToken = localStorage.getItem('idToken');
-      const storedRefreshToken = localStorage.getItem('refreshToken');
-      const storedExpiresIn = localStorage.getItem('expiresIn');
-      const storedTokenTimestamp = localStorage.getItem('tokenTimestamp');
-      if (storedAccessToken && storedIdToken && storedRefreshToken && storedExpiresIn && storedTokenTimestamp) {
-        const currentTime = Math.floor(Date.now() / 1000);
-        const tokenAge = currentTime - Number.parseInt(storedTokenTimestamp, 10);
-        const expiresIn = Number.parseInt(storedExpiresIn, 10);
-
-        if (tokenAge >= expiresIn - 300) {
-          try {
-            const command = new InitiateAuthCommand({
-              AuthFlow: "REFRESH_TOKEN_AUTH",
-              ClientId: import.meta.env.VITE_COGNITO_CLIENT_ID,
-              AuthParameters: {
-                REFRESH_TOKEN: storedRefreshToken
-              }
-            });
-
-            const response = await cognitoClient.send(command);
-            
-            if (response.AuthenticationResult) {
-              const newTokens = {
-                id_token: response.AuthenticationResult.IdToken,
-                access_token: response.AuthenticationResult.AccessToken,
-                refresh_token: response.AuthenticationResult.RefreshToken || storedRefreshToken
-              };
-              
-              localStorage.setItem('accessToken', newTokens.access_token);
-              localStorage.setItem('idToken', newTokens.id_token);
-              if (newTokens.refresh_token) {
-                localStorage.setItem('refreshToken', newTokens.refresh_token);
-              }
-              localStorage.setItem('expiresIn', response.AuthenticationResult.ExpiresIn.toString());
-              localStorage.setItem('tokenTimestamp', Math.floor(Date.now() / 1000).toString());
-              
-              setUserTokens(newTokens);
-              
-              const userCommand = new GetUserCommand({
-                AccessToken: newTokens.access_token
-              });
-              
-              const userData = await cognitoClient.send(userCommand);
-              setUserInfo({
-                username: userData.Username,
-                attributes: userData.UserAttributes.reduce((acc, attr) => {
-                  acc[attr.Name] = attr.Value;
-                  return acc;
-                }, {})
-              });
-              
-              setIsAuthenticated(true);
-            } else {
-              throw new Error('Failed to refresh token');
-            }
-          } catch (error) {
-            console.error('Token refresh failed:', error);
-            cleanAndSignOut();
-          }
-        } else {
-          setUserTokens({
-            id_token: storedIdToken,
-            access_token: storedAccessToken,
-            refresh_token: storedRefreshToken
-          });
-          
-          try {
-            const command = new GetUserCommand({
-              AccessToken: storedAccessToken
-            });
-            
-            const userData = await cognitoClient.send(command);
-            setUserInfo({
-              username: userData.Username,
-              attributes: userData.UserAttributes.reduce((acc, attr) => {
-                acc[attr.Name] = attr.Value;
-                return acc;
-              }, {})
-            });
-            
-            setIsAuthenticated(true);
-          } catch (error) {
-            console.error('Token validation failed:', error);
-            cleanAndSignOut();
-          } finally {
-            setIsLoading(false);
-          }
+      const stored = readStoredSession(LEGACY_SESSION_KEYS);
+      if (stored) {
+        try {
+          const tokens = isTokenExpiring(stored)
+            ? await refreshLegacySession(stored.tokens.refresh_token)
+            : stored.tokens;
+          setUserTokens(tokens);
+          setUserInfo(await fetchUserInfo(tokens.access_token));
+          setIsAuthenticated(true);
+        } catch (error) {
+          console.error('Session restore failed:', error.name);
+          cleanAndSignOut();
         }
       }
       setIsLoading(false);
@@ -891,90 +998,47 @@ function App() {
 
   useEffect(() => {
     const checkSession = async () => {
-      const idToken = localStorage.getItem("id_token");
-      const accessToken = localStorage.getItem("access_token");
-      const refreshToken = localStorage.getItem("refresh_token");
-      const tokenTimestamp = localStorage.getItem("tokenTimestamp");
-      const expiresIn = localStorage.getItem("expiresIn");
-      
-      if (idToken && accessToken && refreshToken && tokenTimestamp && expiresIn) {
-        try {
-          setIsLoading(true);
-          
-          const currentTime = Math.floor(Date.now() / 1000);
-          const tokenAge = currentTime - Number.parseInt(tokenTimestamp, 10);
-          const tokenExpiresIn = Number.parseInt(expiresIn, 10);
-          
-          if (tokenAge >= tokenExpiresIn - 300) {
-            console.log("Token expired or about to expire, refreshing...");
-            const tokens = {
-              id_token: idToken,
-              access_token: accessToken,
-              refresh_token: refreshToken
-            };
-            setUserTokens(tokens);
-            const refreshed = await refreshTokenAndUserInfo();
-            if (!refreshed) {
-              throw new Error("Failed to refresh token");
-            }
-            window.location.reload();
-          } else {
-            try {
-              const command = new GetUserCommand({
-                AccessToken: accessToken
-              });
-              
-              const userData = await cognitoClient.send(command);
-              setUserInfo({
-                username: userData.Username,
-                attributes: userData.UserAttributes.reduce((acc, attr) => {
-                  acc[attr.Name] = attr.Value;
-                  return acc;
-                }, {})
-              });
-              
-              setUserTokens({ 
-                id_token: idToken, 
-                access_token: accessToken,
-                refresh_token: refreshToken 
-              });
-              setIsAuthenticated(true);
-            } catch (error) {
-              if (error.name === "NotAuthorizedException" && error.message.includes("Access Token has expired")) {
-                console.log("Token expired, attempting to refresh...");
-                const tokens = {
-                  id_token: idToken,
-                  access_token: accessToken,
-                  refresh_token: refreshToken
-                };
-                setUserTokens(tokens);
-                const refreshed = await refreshTokenAndUserInfo();
-                if (!refreshed) {
-                  throw new Error("Failed to refresh token");
-                }
-                window.location.reload();
-              } else {
-                throw error;
-              }
-            }
-          }
-        } catch (error) {
-          console.error("Session validation failed, attempting to refresh tokens:", error);
-          const tokens = {
-            id_token: idToken,
-            access_token: accessToken,
-            refresh_token: refreshToken
-          };
-          setUserTokens(tokens);
-          const refreshed = await refreshTokenAndUserInfo();
-          if (!refreshed) {
-            cleanAndSignOut();
-          }
-          setIsAuthenticated(true);
-          window.location.reload();
-        } finally {
-          setIsLoading(false);
+      const stored = readStoredSession(SESSION_KEYS);
+      if (!stored) return;
+
+      const refreshAndReload = async () => {
+        setUserTokens(stored.tokens);
+        const refreshed = await refreshTokenAndUserInfo();
+        if (!refreshed) {
+          throw new Error("Failed to refresh token");
         }
+        window.location.reload();
+      };
+
+      const restoreSession = async () => {
+        try {
+          setUserInfo(await fetchUserInfo(stored.tokens.access_token));
+          setUserTokens(stored.tokens);
+          setIsAuthenticated(true);
+        } catch (error) {
+          if (!isAccessTokenExpiredError(error)) throw error;
+          await refreshAndReload();
+        }
+      };
+
+      setIsLoading(true);
+      try {
+        if (isTokenExpiring(stored)) {
+          await refreshAndReload();
+        } else {
+          await restoreSession();
+        }
+      } catch (error) {
+        console.error("Session validation failed, attempting to refresh tokens:", error.name);
+        setUserTokens(stored.tokens);
+        const refreshed = await refreshTokenAndUserInfo();
+        if (!refreshed) {
+          cleanAndSignOut();
+        }
+        setIsAuthenticated(true);
+        window.location.reload();
+      } finally {
+        setIsLoading(false);
       }
     };
 
@@ -988,22 +1052,10 @@ function App() {
       if (tokens.refresh_token) {
         localStorage.setItem("refresh_token", tokens.refresh_token);
       }
-      localStorage.setItem("tokenTimestamp", Math.floor(Date.now() / 1000).toString());
+      localStorage.setItem("tokenTimestamp", nowInSeconds().toString());
       localStorage.setItem("expiresIn", "3600");
       
-      const command = new GetUserCommand({
-        AccessToken: tokens.access_token
-      });
-      
-      const userData = await cognitoClient.send(command);
-      setUserInfo({
-        username: userData.Username,
-        attributes: userData.UserAttributes.reduce((acc, attr) => {
-          acc[attr.Name] = attr.Value;
-          return acc;
-        }, {})
-      });
-      
+      setUserInfo(await fetchUserInfo(tokens.access_token));
       setUserTokens(tokens);
       setIsAuthenticated(true);
     } catch (error) {
@@ -1152,19 +1204,8 @@ function App() {
         
         setUserTokens(newTokens);
         
-        const userCommand = new GetUserCommand({
-          AccessToken: newTokens.access_token
-        });
-        
-        const userData = await cognitoClient.send(userCommand);
-        setUserInfo({
-          username: userData.Username,
-          attributes: userData.UserAttributes.reduce((acc, attr) => {
-            acc[attr.Name] = attr.Value;
-            return acc;
-          }, {})
-        });
-        
+        setUserInfo(await fetchUserInfo(newTokens.access_token));
+
         const groups = getUserGroups();
         setUserGroups(groups);
         
@@ -1251,48 +1292,20 @@ function App() {
   if (isAuthenticated) {
     return (
       <div className={`app-wrapper ${darkMode ? 'dark-mode' : ''}`}>
-        <header className="header">
-          <div className="left-side-header">
-            <h1 className="app-header-title">RunaVault</h1>
-          </div>
-          <div className="right-side-header">
-            <button 
-              className="btn theme-toggle-button"
-              onClick={toggleDarkMode}
-              title={darkMode ? "Switch to light theme" : "Switch to dark theme"}
-            >
-              <FontAwesomeIcon icon={darkMode ? faSun : faMoon} />
-            </button>
-            <button
-              className="btn user-info"
-              onClick={() => {
-                setActiveTab("user-info");
-                setShowAdminPanel(false);
-                setShowChangePassword(false);
-                setIsCreatingSecret(false);
-              }}
-            >
-              <FontAwesomeIcon icon={faUser} className="me-2" />
-              {userInfo?.attributes?.email || "User"}
-            </button>
-            {isAdmin && (
-              <button
-                className="btn admin-button"
-                onClick={() => setShowAdminPanel(prev => !prev)}
-              >
-                <FontAwesomeIcon icon={faUsersCog} className="me-2" />
-                Admin Panel
-              </button>
-            )}
-            <button
-              className="btn logout"
-              onClick={signOut}
-            >
-              <FontAwesomeIcon icon={faSignOutAlt} className="me-2" />
-              Sign Out
-            </button>
-          </div>
-        </header>
+        <AppHeader
+          darkMode={darkMode}
+          onToggleDarkMode={toggleDarkMode}
+          email={userInfo?.attributes?.email}
+          isAdmin={isAdmin}
+          onShowUserInfo={() => {
+            setActiveTab("user-info");
+            setShowAdminPanel(false);
+            setShowChangePassword(false);
+            setIsCreatingSecret(false);
+          }}
+          onToggleAdminPanel={() => setShowAdminPanel(prev => !prev)}
+          onSignOut={signOut}
+        />
 
         <div className="container py-3">
           <div className="auth-container p-4">
@@ -1303,120 +1316,51 @@ function App() {
               />
             ) : (
               <>
-                <div className={`group-tabs mb-3 ${isGroupsExpanded ? 'expanded' : ''}`}>
-                  {!isCreatingSecret && (
-                    <button
-                      className="btn add-secret-btn me-2"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSelectedGroup(null);
-                        setIsCreatingSecret(true);
-                        setActiveTab("secrets");
-                      }}
-                      title="Add a New Password"
-                    >
-                      <FontAwesomeIcon icon={faPlus} />
-                    </button>
-                  )}
-                  <button
-                    className={`btn tab-button ${activeTab === "secrets" && !selectedGroup ? "active" : ""} me-2`}
-                    onClick={() => {
-                      setActiveTab("secrets");
-                      setSelectedGroup(null);
-                      setIsCreatingSecret(false);
-                      setShowChangePassword(false);
-                    }}
-                  >
-                    My Secrets
-                  </button>
-                  {hasSharedWithMeSecrets && (
-                    <button
-                      className={`btn tab-button ${activeTab === "shared-with-me" ? "active" : ""} me-2`}
-                      onClick={() => {
-                        setActiveTab("shared-with-me");
-                        setSelectedGroup(null);
-                        setIsCreatingSecret(false);
-                        setShowChangePassword(false);
-                      }}
-                    >
-                      Shared with Me
-                    </button>
-                  )}
-                  {userGroups.map(group => (
-                    <button
-                      key={group}
-                      className={`btn tab-button ${activeTab === "secrets" && selectedGroup === group ? "active" : ""} me-2`}
-                      title={`Group: ${group}`}
-                      onClick={() => {
-                        setActiveTab("secrets");
-                        setSelectedGroup(group);
-                        setIsCreatingSecret(false);
-                        setShowChangePassword(false);
-                      }}
-                    >
-                      {group}
-                    </button>
-                  ))}
-                  {userGroups.length > 5 && (
-                  <button
-                    className="expand-button"
-                    onClick={() => setIsGroupsExpanded(!isGroupsExpanded)}
-                    title={isGroupsExpanded ? "Collapse groups" : "Expand groups"}
-                  >
-                    <FontAwesomeIcon icon={isGroupsExpanded ? faChevronUp : faChevronDown} />
-                  </button>
-                 )}
-             </div>
+                <GroupTabs
+                  activeTab={activeTab}
+                  selectedGroup={selectedGroup}
+                  isCreatingSecret={isCreatingSecret}
+                  hasSharedWithMeSecrets={hasSharedWithMeSecrets}
+                  userGroups={userGroups}
+                  isExpanded={isGroupsExpanded}
+                  onToggleExpanded={() => setIsGroupsExpanded(prev => !prev)}
+                  onAddSecret={() => {
+                    setSelectedGroup(null);
+                    setIsCreatingSecret(true);
+                    setActiveTab("secrets");
+                  }}
+                  onSelectTab={(tab, group) => {
+                    setActiveTab(tab);
+                    setSelectedGroup(group);
+                    setIsCreatingSecret(false);
+                    setShowChangePassword(false);
+                  }}
+                />
                 <div className="tab-content">
                   {activeTab === "user-info" && (
-                    <>
-                      {showChangePassword ? (
-                        <ChangePasswordForm
-                          accessToken={userTokens?.access_token}
-                          idToken={userTokens?.id_token}
-                          onSuccess={() => setShowChangePassword(false)}
-                          onCancel={() => setShowChangePassword(false)}
-                        />
-                      ) : (
-                        <div>
-                          <UserInfoTab 
-                            user={{...userInfo, id_token: userTokens?.id_token, access_token: userTokens?.access_token, refresh_token: userTokens?.refresh_token}} 
-                            onRefreshSession={refreshSessionAndData}
-                          />
-                          <button
-                            className="btn btn-primary mt-3"
-                            onClick={() => setShowChangePassword(true)}
-                          >
-                            Change Password
-                          </button>
-                        </div>
-                      )}
-                    </>
+                    <UserInfoPanel
+                      userInfo={userInfo}
+                      userTokens={userTokens}
+                      showChangePassword={showChangePassword}
+                      onShowChangePassword={setShowChangePassword}
+                      onRefreshSession={refreshSessionAndData}
+                    />
                   )}
                   {(activeTab === "secrets" || activeTab === "shared-with-me") && (
-                    <>
-                      {isCreatingSecret ? (
-                        <CreateSecretForm
-                          accessToken={userTokens?.access_token}
-                          idToken={userTokens?.id_token}
-                          existingTags={existingTags}
-                          onSecretCreated={() => {
-                            setIsCreatingSecret(false);
-                            resetSecretsData();
-                          }}
-                          onOpenForm={() => setIsCreatingSecret(true)}
-                        />
-                      ) : (
-                        <SecretsTab
-                          accessToken={userTokens?.access_token}
-                          idToken={userTokens?.id_token}
-                          group={selectedGroup}
-                          mode={activeTab === "shared-with-me" ? "sharedWithMe" : undefined}
-                          secretsData={secrets}
-                          onUpdateSecretsData={updateSecretsData}
-                        />
-                      )}
-                    </>
+                    <SecretsPanel
+                      userTokens={userTokens}
+                      isCreatingSecret={isCreatingSecret}
+                      existingTags={existingTags}
+                      onSecretCreated={() => {
+                        setIsCreatingSecret(false);
+                        resetSecretsData();
+                      }}
+                      onOpenForm={() => setIsCreatingSecret(true)}
+                      selectedGroup={selectedGroup}
+                      sharedWithMe={activeTab === "shared-with-me"}
+                      secrets={secrets}
+                      onUpdateSecretsData={updateSecretsData}
+                    />
                   )}
                 </div>
               </>
@@ -1427,7 +1371,7 @@ function App() {
     );
   }
 
-  return <LoginForm onSignIn={handleSignIn} onSignOut={cleanAndSignOut} />;
+  return <LoginForm onSignIn={handleSignIn} />;
 }
 
 export default function AppWrapper() {

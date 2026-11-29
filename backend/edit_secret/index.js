@@ -4,6 +4,98 @@ import { verifyToken, formatResponse, parseBody, getAuthToken } from "/opt/utils
 const dynamoDB = new DynamoDBClient({});
 const TABLE_PREFIX = process.env.TABLE_PREFIX || "RunaVault_";
 
+const MAX_NOTES_LENGTH = 500;
+
+const orNone = (list) => (Array.isArray(list) && list.length > 0 ? list : ["NONE"]);
+const withoutNone = (list) => (list[0] === "NONE" ? [] : list);
+const rolesToPlain = (rolesMap) =>
+  Object.fromEntries(Object.entries(rolesMap).map(([k, v]) => [k, v.S]));
+const rolesToDynamo = (roles) =>
+  Object.fromEntries(Object.entries(roles).map(([k, v]) => [k, { S: v }]));
+
+// Owners may always edit; others need an "editor" role through one of their groups.
+const canEdit = (isOwner, storedItem, userGroups) => {
+  if (isOwner) return true;
+  const roles = storedItem.shared_with_roles?.M || {};
+  return userGroups.some((group) => roles[group]?.S === "editor");
+};
+
+const collectShareTargets = (items, attribute) =>
+  items
+    .filter((item) => item[attribute]?.S && item[attribute].S !== "NONE")
+    .map((item) => item[attribute].S);
+
+const getExistingSharedWith = (matchingItems) => ({
+  users: collectShareTargets(matchingItems, "shared_with_users"),
+  groups: collectShareTargets(matchingItems, "shared_with_groups"),
+  roles: matchingItems[0].shared_with_roles?.M
+    ? rolesToPlain(matchingItems[0].shared_with_roles.M)
+    : {},
+});
+
+const mergeSharedWith = (sharedWith, existing) => {
+  if (!sharedWith) return existing;
+  return {
+    users: sharedWith.users ?? existing.users,
+    groups: sharedWith.groups ?? existing.groups,
+    roles: sharedWith.roles ?? existing.roles,
+  };
+};
+
+const nextVersion = (storedItem) =>
+  storedItem.version?.N ? String(Number.parseInt(storedItem.version.N, 10) + 1) : "1";
+
+const buildBaseItem = ({ body, ownerId, site, effectiveSubdirectory, updatedSharedWith, stored, lastModified }) => {
+  const { favorite, username, password, encrypted, notes, tags } = body;
+  return {
+    user_id: { S: ownerId },
+    username: { S: username ?? stored.username.S },
+    password: { S: password ?? stored.password.S },
+    encrypted: { BOOL: encrypted ?? stored.encrypted?.BOOL ?? true },
+    shared_with_roles: {
+      M: Object.keys(updatedSharedWith.roles).length > 0
+        ? rolesToDynamo(updatedSharedWith.roles)
+        : stored.shared_with_roles?.M || {},
+    },
+    subdirectory: { S: effectiveSubdirectory },
+    last_modified: { S: lastModified },
+    notes: { S: notes ?? stored.notes?.S ?? "" },
+    tags: { SS: tags?.length ? tags : ["NONE"] },
+    favorite: { BOOL: favorite ?? stored.favorite?.BOOL ?? false },
+    version: { N: nextVersion(stored) },
+    password_id: { S: stored.password_id?.S || site.split("#")[2] || "" },
+  };
+};
+
+// Write one item per share target (group or user) with a conditional put.
+const putShareItem = (ownerId, baseDynamoItem, site, kind, target) => {
+  const compositeKey = `${site}#${kind}:${target}`;
+  const dynamoItem = {
+    ...baseDynamoItem,
+    site: { S: compositeKey },
+    shared_with_groups: { S: kind === "group" ? target : "NONE" },
+    shared_with_users: { S: kind === "user" ? target : "NONE" },
+  };
+  return dynamoDB.send(
+    new PutItemCommand({
+      TableName: `${TABLE_PREFIX}passwords`,
+      Item: dynamoItem,
+      ConditionExpression: "attribute_not_exists(user_id) AND attribute_not_exists(site)",
+    })
+  ).catch((conditionError) => {
+    if (conditionError.name === "ConditionalCheckFailedException") {
+      throw new Error(`An item with user_id ${ownerId} and site ${compositeKey} already exists for ${kind} ${target}`);
+    }
+    throw conditionError;
+  });
+};
+
+const statusFromError = (error) => {
+  if (error.message.includes("Unauthorized")) return 401;
+  if (error.message.includes("not found")) return 404;
+  return 500;
+};
+
 export const handler = async (event) => {
   try {
     const token = getAuthToken(event);
@@ -15,18 +107,7 @@ export const handler = async (event) => {
       return formatResponse(400, { message: "Missing site parameter" });
     }
 
-    const {
-      site,
-      user_id = userId,
-      subdirectory,
-      favorite,
-      username,
-      password,
-      encrypted,
-      sharedWith,
-      notes,
-      tags,
-    } = body;
+    const { site, user_id = userId, subdirectory, sharedWith, notes } = body;
 
     if (!site.includes("#")) {
       return formatResponse(400, {
@@ -34,7 +115,6 @@ export const handler = async (event) => {
       });
     }
 
-    const MAX_NOTES_LENGTH = 500;
     if (notes && notes.length > MAX_NOTES_LENGTH) {
       return formatResponse(400, {
         message: `Notes cannot exceed ${MAX_NOTES_LENGTH} characters`,
@@ -42,11 +122,7 @@ export const handler = async (event) => {
     }
 
     const effectiveSubdirectory = subdirectory || "default";
-
-    const userGroups = [];
-    if (decoded['cognito:groups']) {
-      userGroups.push(...decoded['cognito:groups']);
-    }
+    const userGroups = decoded["cognito:groups"] ? [...decoded["cognito:groups"]] : [];
 
     const queryResponse = await dynamoDB.send(
       new QueryCommand({
@@ -63,149 +139,45 @@ export const handler = async (event) => {
     if (matchingItems.length === 0) {
       return formatResponse(404, { message: "Password not found" });
     }
+    const stored = matchingItems[0];
 
-    const storedSubdirectory = matchingItems[0].subdirectory?.S || "default";
-    const isSubdirectoryChanged = effectiveSubdirectory !== storedSubdirectory;
-
-    const isOwner = user_id === userId;
-    let hasEditPermission = isOwner;
-
-    if (!isOwner) {
-      const roles = matchingItems[0].shared_with_roles?.M || {};
-      
-      for (const group of userGroups) {
-        if (roles[group]?.S === "editor") {
-          hasEditPermission = true;
-          break;
-        }
-      }
-
-      if (!hasEditPermission) {
-        return formatResponse(403, { 
-          message: "Permission denied: You can only edit your own secrets or those where you're an editor" 
-        });
-      }
+    if (!canEdit(user_id === userId, stored, userGroups)) {
+      return formatResponse(403, {
+        message: "Permission denied: You can only edit your own secrets or those where you're an editor"
+      });
     }
 
-    const existingSharedWith = {
-      users: matchingItems
-        .filter((item) => item.shared_with_users?.S && item.shared_with_users.S !== "NONE")
-        .map((item) => item.shared_with_users.S),
-      groups: matchingItems
-        .filter((item) => item.shared_with_groups?.S && item.shared_with_groups.S !== "NONE")
-        .map((item) => item.shared_with_groups.S),
-      roles: matchingItems[0].shared_with_roles?.M
-        ? Object.fromEntries(Object.entries(matchingItems[0].shared_with_roles.M).map(([k, v]) => [k, v.S]))
-        : {},
-    };
-
-    const updatedSharedWith = sharedWith
-      ? {
-          users: sharedWith.users ?? existingSharedWith.users,
-          groups: sharedWith.groups ?? existingSharedWith.groups,
-          roles: sharedWith.roles ?? existingSharedWith.roles,
-        }
-      : existingSharedWith;
-
+    const isSubdirectoryChanged = effectiveSubdirectory !== (stored.subdirectory?.S || "default");
+    const updatedSharedWith = mergeSharedWith(sharedWith, getExistingSharedWith(matchingItems));
     const lastModified = new Date().toISOString();
-    const baseDynamoItem = {
-      user_id: { S: user_id },
-      username: { S: username ?? matchingItems[0].username.S },
-      password: { S: password ?? matchingItems[0].password.S },
-      encrypted: { BOOL: encrypted ?? matchingItems[0].encrypted?.BOOL ?? true },
-      shared_with_roles: {
-        M:
-          Object.keys(updatedSharedWith.roles).length > 0
-            ? Object.fromEntries(Object.entries(updatedSharedWith.roles).map(([k, v]) => [k, { S: v }]))
-            : matchingItems[0].shared_with_roles?.M || {},
-      },
-      subdirectory: { S: effectiveSubdirectory },
-      last_modified: { S: lastModified },
-      notes: { S: notes ?? matchingItems[0].notes?.S ?? "" },
-      tags: { SS: tags?.length ? tags : ["NONE"] },
-      favorite: { BOOL: favorite ?? matchingItems[0].favorite?.BOOL ?? false },
-      version: {
-        N: matchingItems[0].version?.N
-          ? String(Number.parseInt(matchingItems[0].version.N, 10) + 1)
-          : "1",
-      },
-      password_id: { S: matchingItems[0].password_id?.S || site.split("#")[2] || "" },
-    };
+    const baseDynamoItem = buildBaseItem({
+      body, ownerId: user_id, site, effectiveSubdirectory, updatedSharedWith, stored, lastModified,
+    });
 
-    const deletePromises = matchingItems.map((item) =>
-      dynamoDB.send(
-        new DeleteItemCommand({
-          TableName: `${TABLE_PREFIX}passwords`,
-          Key: {
-            user_id: { S: user_id },
-            site: { S: item.site.S },
-          },
-        })
+    await Promise.all(
+      matchingItems.map((item) =>
+        dynamoDB.send(
+          new DeleteItemCommand({
+            TableName: `${TABLE_PREFIX}passwords`,
+            Key: {
+              user_id: { S: user_id },
+              site: { S: item.site.S },
+            },
+          })
+        )
       )
     );
-    await Promise.all(deletePromises);
 
-    const groups = Array.isArray(updatedSharedWith.groups) && updatedSharedWith.groups.length > 0
-      ? updatedSharedWith.groups
-      : ["NONE"];
-    const users = Array.isArray(updatedSharedWith.users) && updatedSharedWith.users.length > 0
-      ? updatedSharedWith.users
-      : ["NONE"];
-    const putPromises = [];
-
-    groups.forEach((group) => {
-      const compositeKey = `${site}#group:${group}`;
-      const dynamoItem = {
-        ...baseDynamoItem,
-        site: { S: compositeKey },
-        shared_with_groups: { S: group },
-        shared_with_users: { S: "NONE" },
-      };
-      putPromises.push(
-        dynamoDB.send(
-          new PutItemCommand({
-            TableName: `${TABLE_PREFIX}passwords`,
-            Item: dynamoItem,
-            ConditionExpression: "attribute_not_exists(user_id) AND attribute_not_exists(site)",
-          })
-        ).catch((conditionError) => {
-          if (conditionError.name === "ConditionalCheckFailedException") {
-            throw new Error(`An item with user_id ${user_id} and site ${compositeKey} already exists for group ${group}`);
-          }
-          throw conditionError;
-        })
-      );
-    });
-
-    users.forEach((sharedUser) => {
-      const compositeKey = `${site}#user:${sharedUser}`;
-      const dynamoItem = {
-        ...baseDynamoItem,
-        site: { S: compositeKey },
-        shared_with_groups: { S: "NONE" },
-        shared_with_users: { S: sharedUser },
-      };
-      putPromises.push(
-        dynamoDB.send(
-          new PutItemCommand({
-            TableName: `${TABLE_PREFIX}passwords`,
-            Item: dynamoItem,
-            ConditionExpression: "attribute_not_exists(user_id) AND attribute_not_exists(site)",
-          })
-        ).catch((conditionError) => {
-          if (conditionError.name === "ConditionalCheckFailedException") {
-            throw new Error(`An item with user_id ${user_id} and site ${compositeKey} already exists for user ${sharedUser}`);
-          }
-          throw conditionError;
-        })
-      );
-    });
-
-    await Promise.all(putPromises);
+    const groups = orNone(updatedSharedWith.groups);
+    const users = orNone(updatedSharedWith.users);
+    await Promise.all([
+      ...groups.map((group) => putShareItem(user_id, baseDynamoItem, site, "group", group)),
+      ...users.map((sharedUser) => putShareItem(user_id, baseDynamoItem, site, "user", sharedUser)),
+    ]);
 
     return formatResponse(200, {
-      message: isSubdirectoryChanged 
-        ? "Password updated successfully and moved to new subdirectory" 
+      message: isSubdirectoryChanged
+        ? "Password updated successfully and moved to new subdirectory"
         : "Password updated successfully",
       secret: {
         site: site,
@@ -215,8 +187,8 @@ export const handler = async (event) => {
         password: baseDynamoItem.password.S,
         encrypted: baseDynamoItem.encrypted.BOOL,
         sharedWith: {
-          users: users[0] === "NONE" ? [] : users,
-          groups: groups[0] === "NONE" ? [] : groups,
+          users: withoutNone(users),
+          groups: withoutNone(groups),
           roles: updatedSharedWith.roles,
         },
         notes: baseDynamoItem.notes.S,
@@ -228,12 +200,7 @@ export const handler = async (event) => {
     });
   } catch (error) {
     console.error("Error updating secret:", error);
-    const statusCode = error.message.includes("Unauthorized")
-      ? 401
-      : error.message.includes("not found")
-      ? 404
-      : 500;
-    return formatResponse(statusCode, {
+    return formatResponse(statusFromError(error), {
       message: error.message || "Internal Server Error",
     });
   }

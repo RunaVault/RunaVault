@@ -59,6 +59,21 @@ resource "aws_s3_bucket_policy" "react_app_policy" {
             "AWS:SourceArn" = "arn:aws:cloudfront::${data.aws_caller_identity.current.account_id}:distribution/${aws_cloudfront_distribution.react_app_distribution.id}"
           }
         }
+      },
+      {
+        Sid       = "DenyInsecureTransport"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource = [
+          aws_s3_bucket.runa_vault_bucket.arn,
+          "${aws_s3_bucket.runa_vault_bucket.arn}/*"
+        ]
+        Condition = {
+          Bool = {
+            "aws:SecureTransport" = "false"
+          }
+        }
       }
     ]
   })
@@ -87,6 +102,7 @@ resource "aws_cloudfront_origin_access_control" "oac" {
 # ----------------------------
 # Logging bucket
 # ----------------------------
+# Access-logging the log bucket itself would be circular (Sonar S6258 suppressed in sonarcloud.yml)
 resource "aws_s3_bucket" "logging_bucket" { #tfsec:ignore:aws-s3-enable-bucket-logging tfsec:ignore:aws-s3-enable-versioning
   bucket = "runavault-logging-${data.aws_caller_identity.current.account_id}-${data.aws_region.current.region}-${random_string.suffix.result}"
 
@@ -109,6 +125,33 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "logging_bucket" {
 
     bucket_key_enabled = true
   }
+}
+
+resource "aws_s3_bucket_policy" "logging_bucket_policy" {
+  bucket = aws_s3_bucket.logging_bucket.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "DenyInsecureTransport"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource = [
+          aws_s3_bucket.logging_bucket.arn,
+          "${aws_s3_bucket.logging_bucket.arn}/*"
+        ]
+        Condition = {
+          Bool = {
+            "aws:SecureTransport" = "false"
+          }
+        }
+      }
+    ]
+  })
+
+  depends_on = [aws_s3_bucket_public_access_block.logging_bucket_private]
 }
 
 resource "aws_s3_bucket_public_access_block" "logging_bucket_private" {
@@ -258,7 +301,7 @@ resource "null_resource" "build_react_app" {
     environment = {
       VITE_API_GATEWAY_ENDPOINT = "https://${var.api_domain}/"
       VITE_KMS_KEY_ID           = aws_kms_key.this.key_id
-      VITE_AWS_REGION           = data.aws_region.current.name
+      VITE_AWS_REGION           = data.aws_region.current.region
       VITE_COGNITO_CLIENT_ID    = aws_cognito_user_pool_client.app_client.id
       VITE_COGNITO_DOMAIN       = "https://${aws_cognito_user_pool_domain.main.domain}"
       VITE_COGNITO_ID           = aws_cognito_user_pool.main.id
@@ -277,8 +320,8 @@ resource "null_resource" "deploy_frontend" {
 
   provisioner "local-exec" {
     command = <<EOT
-      aws s3 sync ${path.module}/../../frontend/build s3://${aws_s3_bucket.runa_vault_bucket.id} --delete --region ${data.aws_region.current.name} && \
-      aws cloudfront create-invalidation --distribution-id ${aws_cloudfront_distribution.react_app_distribution.id} --paths "/*" --region ${data.aws_region.current.name}
+      aws s3 sync ${path.module}/../../frontend/build s3://${aws_s3_bucket.runa_vault_bucket.id} --delete --region ${data.aws_region.current.region} && \
+      aws cloudfront create-invalidation --distribution-id ${aws_cloudfront_distribution.react_app_distribution.id} --paths "/*" --region ${data.aws_region.current.region}
     EOT
   }
 }

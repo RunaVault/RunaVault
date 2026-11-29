@@ -25,7 +25,6 @@ function CreateSecretForm({ accessToken, idToken, onSecretCreated, onOpenForm, e
   const [availableUsers, setAvailableUsers] = useState([]);
   const [availableGroups, setAvailableGroups] = useState([]);
   const [passwordError, setPasswordError] = useState(null);
-  const [userFilter, setUserFilter] = useState("");
   const [filteredAvailableUsers, setFilteredAvailableUsers] = useState([]);
   const [siteError, setSiteError] = useState(null);
   const [usernameError, setUsernameError] = useState(null);
@@ -213,28 +212,6 @@ function CreateSecretForm({ accessToken, idToken, onSecretCreated, onOpenForm, e
     }
   };
 
-  const filterUsers = (query) => {
-    if (!query.trim()) {
-      setFilteredAvailableUsers(availableUsers);
-      return;
-    }
-    
-    const lowercasedQuery = query.toLowerCase().trim();
-    const filtered = availableUsers.filter(user => 
-      user.label.toLowerCase().includes(lowercasedQuery) ||
-      user.email?.toLowerCase().includes(lowercasedQuery) || 
-      user.given_name?.toLowerCase().includes(lowercasedQuery) || 
-      user.family_name?.toLowerCase().includes(lowercasedQuery) 
-    );
-    
-    setFilteredAvailableUsers(filtered);
-  };
-
-  const handleUserFilterChange = (e) => {
-    const query = e.target.value;
-    setUserFilter(query);
-    filterUsers(query);
-  };
 
   useEffect(() => {
     setFilteredAvailableUsers(availableUsers);
@@ -383,7 +360,7 @@ function CreateSecretForm({ accessToken, idToken, onSecretCreated, onOpenForm, e
               value={shareWithUsers}
               onChange={(selected) => setShareWithUsers(selected || [])}
               placeholder="Select or type name/email"
-              noOptionsMessage={() => userFilter ? "No users found" : "No users available"}
+              noOptionsMessage={() => "No users available"}
               isLoading={loading}
               isDisabled={loading || !!error}
             />
@@ -409,8 +386,9 @@ function CreateSecretForm({ accessToken, idToken, onSecretCreated, onOpenForm, e
               <div className="mt-3">
                 {shareWithGroups.map(group => (
                   <div key={group.value} className="permission-row d-flex align-items-center mb-2">
-                    <label className="me-2">"{group.label}" Members' Role:</label>
+                    <label htmlFor={`create-role-${group.value}`} className="me-2">"{group.label}" Members' Role:</label>
                     <Select
+                      inputId={`create-role-${group.value}`}
                       options={[
                         { value: "viewer", label: "Viewer" },
                         { value: "editor", label: "Editor" }

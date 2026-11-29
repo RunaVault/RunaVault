@@ -7,12 +7,20 @@ All notable changes to this project will be documented in this file.
 - **SonarCloud analysis runs in CI** — `sonarcloud.yml` now checks out the repository, runs the backend tests and uploads Jest coverage using `SonarSource/sonarqube-scan-action` (the deprecated `sonarcloud-github-action` is removed). The project key is `RunaVault_RunaVault`. Automatic Analysis must be disabled for the project in SonarCloud
 - **CI hardening** — GitHub Actions are pinned to commit SHAs and backend dependencies are installed with `npm ci --ignore-scripts`
 - **Frontend refactors** — shared row rendering, secret preparation and decryption lookup in `SecretsTab`; shared `ValidatedInput` for login and password forms; shared `putShareItem` in `share_directory`. No behavior change intended
+- **SonarCloud findings resolved** — Lambda handlers (`create_secret`, `edit_secret`, `get_secret`, `share_directory`, `edit_users`, `list_*`) and the larger frontend components (`LoginForm`, `App`, `AdminPanel`, `SecretsTab`, `BackgroundAnimation`) are split into smaller helpers with no intended behavior change. Cognito pagination is requested page by page without `await` in loops; `share_directory` processes secrets in parallel; per-recipient KMS encryption runs in parallel (ciphertext format unchanged)
+- **Sonar rule exclusions** — `javascript:S6859` is ignored for `backend/*/index.js` (Lambda layers must be imported from `/opt/utils.js`) and `terraform:S6258` for `terraform/modules/frontend.tf` (logging the log bucket is circular; CloudFront logging stays off for cost)
+- **Accessibility** — copy cells, the directory toggle and the MFA secret code are real `<button>` elements; form labels are associated with their react-select inputs; button colors meet WCAG AA contrast (red `#d32f2f`, green `#2e7d32`, dark text on the orange edit button)
+- **Clipboard** — copying uses only the async Clipboard API (available in the HTTPS/localhost contexts RunaVault runs in); the deprecated `document.execCommand` fallback is removed
+- **Duplicate CSS selectors merged** in `App.css` without changing the cascade
+- **Architecture diagram** in README is now a Mermaid diagram covering every AWS component and the encryption flow
 
 ### Fixed
 - **Copy to clipboard** — failures are reported instead of always showing "Copied!", and the fallback no longer leaves the copied value in a hidden textarea
 - **Keyboard access** — copy cells, directory headers and the MFA secret code can be used with Tab and Enter/Space; the Share Directory button keeps working from the keyboard
 
 ### Security
+- **S3 HTTPS-only access** — the frontend and logging buckets deny requests where `aws:SecureTransport` is false
+- **No tokens in browser logs** — the login flow no longer logs Cognito responses (which contain ID, access and refresh tokens), and the share-directory response is no longer logged
 - **Password generator** uses `crypto.getRandomValues` with rejection sampling instead of `Math.random`
 - **Tests** for `cognito:groups` claim parsing in `get_secret` and for conditional writes of new share items in `share_directory`
 

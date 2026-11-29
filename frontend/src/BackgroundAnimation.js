@@ -117,115 +117,125 @@ const initBackgroundAnimation = () => {
         });
     }
 
-    function connectParticles() {
+    function distanceBetween(p1, p2) {
+        return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+    }
+
+    function strokeLine(from, to) {
+        ctx.beginPath();
+        ctx.moveTo(from.x, from.y);
+        ctx.lineTo(to.x, to.y);
+        ctx.stroke();
+    }
+
+    // Bright links between the "locked" nodes that form the vault outline.
+    function connectLockedNodes() {
+        const maxDistance = config.connectionDistance * 1.5;
         for (let i = 0; i < config.lockedNodes; i++) {
             for (let j = i + 1; j < config.lockedNodes; j++) {
                 const p1 = particles[i];
                 const p2 = particles[j];
-                const dx = p1.x - p2.x;
-                const dy = p1.y - p2.y;
-                const distance = Math.sqrt(dx * dx + dy * dy);
-                
-                if (distance < config.connectionDistance * 1.5) {
-                    const opacity = 1 - (distance / (config.connectionDistance * 1.5));
-                    ctx.strokeStyle = `rgba(180, 180, 180, ${opacity * 0.7})`;
-                    ctx.lineWidth = config.lineWidth * 1.2;
-                    
-                    ctx.beginPath();
-                    ctx.moveTo(p1.x, p1.y);
-                    ctx.lineTo(p2.x, p2.y);
-                    ctx.stroke();
-                    
-                    p1.connections++;
-                    p2.connections++;
-                }
+                const distance = distanceBetween(p1, p2);
+                if (distance >= maxDistance) continue;
+
+                const opacity = 1 - (distance / maxDistance);
+                ctx.strokeStyle = `rgba(180, 180, 180, ${opacity * 0.7})`;
+                ctx.lineWidth = config.lineWidth * 1.2;
+                strokeLine(p1, p2);
+
+                p1.connections++;
+                p2.connections++;
             }
         }
-        
+    }
+
+    function drawConnection(p1, p2, distance) {
+        const opacity = 1 - (distance / config.connectionDistance);
+        if (p1.isLockedNode || p2.isLockedNode) {
+            ctx.strokeStyle = `rgba(180, 180, 180, ${opacity * 0.5})`;
+            ctx.lineWidth = config.lineWidth;
+        } else {
+            ctx.strokeStyle = `rgba(160, 160, 160, ${opacity * 0.2})`;
+            ctx.lineWidth = config.lineWidth * 0.7;
+        }
+
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+
+        // Occasionally draw a jagged "circuit" line instead of a straight one.
+        if (Math.random() > 0.7 && !(p1.isLockedNode && p2.isLockedNode)) {
+            const segments = Math.floor(Math.random() * 2) + 1;
+            for (let s = 0; s < segments; s++) {
+                const ratio = (s + 1) / (segments + 1);
+                const offset = (Math.random() - 0.5) * 15;
+                ctx.lineTo(
+                    p1.x + (p2.x - p1.x) * ratio + offset,
+                    p1.y + (p2.y - p1.y) * ratio + offset
+                );
+            }
+        }
+
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+
+        p1.connections++;
+        p2.connections++;
+    }
+
+    function connectNearbyParticles() {
         for (let i = 0; i < particles.length; i++) {
             if (particles[i].connections > 5) continue;
-            
-            for (let j = i + 1; j < particles.length; j++) {
 
+            for (let j = i + 1; j < particles.length; j++) {
                 if (particles[j].connections > 5) continue;
-                
-                const dx = particles[i].x - particles[j].x;
-                const dy = particles[i].y - particles[j].y;
-                const distance = Math.sqrt(dx * dx + dy * dy);
-                
+
+                const distance = distanceBetween(particles[i], particles[j]);
                 if (distance < config.connectionDistance) {
-                    const opacity = 1 - (distance / config.connectionDistance);
-                    
-                    if (particles[i].isLockedNode || particles[j].isLockedNode) {
-                        ctx.strokeStyle = `rgba(180, 180, 180, ${opacity * 0.5})`;
-                        ctx.lineWidth = config.lineWidth;
-                    } else {
-                        ctx.strokeStyle = `rgba(160, 160, 160, ${opacity * 0.2})`;
-                        ctx.lineWidth = config.lineWidth * 0.7;
-                    }
-                    
-                    ctx.beginPath();
-                    ctx.moveTo(particles[i].x, particles[i].y);
-                    
-                    if (Math.random() > 0.7 && !(particles[i].isLockedNode && particles[j].isLockedNode)) {
-                        const segments = Math.floor(Math.random() * 2) + 1;
-                        for (let s = 0; s < segments; s++) {
-                            const ratio = (s + 1) / (segments + 1);
-                            const midX = particles[i].x + (particles[j].x - particles[i].x) * ratio;
-                            const midY = particles[i].y + (particles[j].y - particles[i].y) * ratio;
-                            const offset = (Math.random() - 0.5) * 15;
-                            
-                            ctx.lineTo(midX + offset, midY + offset);
-                        }
-                        
-                        ctx.lineTo(particles[j].x, particles[j].y);
-                    } else {
-                        ctx.lineTo(particles[j].x, particles[j].y);
-                    }
-                    
-                    ctx.stroke();
-                    
-                    particles[i].connections++;
-                    particles[j].connections++;
+                    drawConnection(particles[i], particles[j], distance);
                 }
             }
         }
-        
+    }
+
+    function findClosestLockedNode(index) {
+        const p1 = particles[index];
+        let closest = -1;
+        let minDist = Infinity;
+        for (let j = 0; j < config.lockedNodes; j++) {
+            if (j === index) continue;
+            const dist = distanceBetween(p1, particles[j]);
+            if (dist < minDist && dist < config.connectionDistance * 1.5) {
+                minDist = dist;
+                closest = j;
+            }
+        }
+        return closest;
+    }
+
+    // Small dots travelling between neighbouring locked nodes.
+    function drawDataPulses() {
         for (let i = 0; i < 3; i++) {
             const idx1 = Math.floor(Math.random() * config.lockedNodes);
-            if (idx1 >= 0 && idx1 < particles.length && particles[idx1].isLockedNode) {
-                const p1 = particles[idx1];
-                
-                let closest = -1;
-                let minDist = Infinity;
-                
-                for (let j = 0; j < config.lockedNodes; j++) {
-                    if (j !== idx1) {
-                        const p2 = particles[j];
-                        const dist = Math.sqrt((p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2);
-                        if (dist < minDist && dist < config.connectionDistance * 1.5) {
-                            minDist = dist;
-                            closest = j;
-                        }
-                    }
-                }
-                
-                if (closest >= 0) {
-                    const p2 = particles[closest];
-                    
-                    const time = Date.now() * 0.001;
-                    const pos = ((time * 2) % 1);
-                    
-                    const x = p1.x + (p2.x - p1.x) * pos;
-                    const y = p1.y + (p2.y - p1.y) * pos;
-                    
-                    ctx.beginPath();
-                    ctx.arc(x, y, 1.5, 0, Math.PI * 2);
-                    ctx.fillStyle = 'rgba(200, 200, 200, 0.8)';
-                    ctx.fill();
-                }
-            }
+            if (idx1 < 0 || idx1 >= particles.length || !particles[idx1].isLockedNode) continue;
+
+            const closest = findClosestLockedNode(idx1);
+            if (closest < 0) continue;
+
+            const p1 = particles[idx1];
+            const p2 = particles[closest];
+            const pos = ((Date.now() * 0.001 * 2) % 1);
+
+            ctx.beginPath();
+            ctx.arc(p1.x + (p2.x - p1.x) * pos, p1.y + (p2.y - p1.y) * pos, 1.5, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(200, 200, 200, 0.8)';
+            ctx.fill();
         }
+    }
+
+    function connectParticles() {
+        connectLockedNodes();
+        connectNearbyParticles();
+        drawDataPulses();
     }
 
     animate();

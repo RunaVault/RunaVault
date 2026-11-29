@@ -63,8 +63,9 @@ export const handler = async (event) => {
 
   } catch (error) {
     console.error("Error deleting password:", error);
-    const statusCode = error.message.includes("Unauthorized") ? 401 : 
-                      error.message.includes("not found") ? 404 : 500;
+    let statusCode = 500;
+    if (error.message.includes("Unauthorized")) statusCode = 401;
+    else if (error.message.includes("not found")) statusCode = 404;
     return formatResponse(statusCode, { 
       message: error.message || "Internal Server Error" 
     });

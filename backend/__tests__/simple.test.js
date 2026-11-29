@@ -4,7 +4,8 @@
 
 describe('Simple Tests', () => {
   it('should pass a basic test', () => {
-    expect(1 + 1).toBe(2);
+    const sum = [1, 1].reduce((total, n) => total + n, 0);
+    expect(sum).toBe(2);
   });
 
   it('should handle async operations', async () => {

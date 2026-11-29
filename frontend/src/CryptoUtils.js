@@ -55,7 +55,7 @@ const initKMS = async (idToken) => {
 
 const arrayBufferToBase64 = (buffer) => {
   const bytes = new Uint8Array(buffer);
-  const binString = String.fromCharCode(...bytes);
+  const binString = String.fromCodePoint(...bytes);
   return btoa(binString);
 };
 
@@ -63,7 +63,7 @@ const base64ToUint8Array = (base64) => {
   const binString = atob(base64);
   const bytes = new Uint8Array(binString.length);
   for (let i = 0; i < binString.length; i++) {
-    bytes[i] = binString.charCodeAt(i);
+    bytes[i] = binString.codePointAt(i);
   }
   return bytes;
 };
@@ -87,35 +87,18 @@ export const encryptPassword = async (password, idToken, shareWithUsers = [], sh
       sharedWith: { users: [], groups: [] },
     };
 
-    if (shareWithUsers.length > 0) {
-      for (const userId of shareWithUsers) {
-        const sharedEncryptParams = {
-          KeyId: KMS_KEY_ID,
-          Plaintext: passwordBuffer,
-          EncryptionContext: { userId, purpose: 'password-manager' },
-        };
-        const sharedKmsResponse = await kms.send(new EncryptCommand(sharedEncryptParams));
-        result.sharedWith.users.push({
-          userId,
-          encryptedPassword: arrayBufferToBase64(sharedKmsResponse.CiphertextBlob),
-        });
-      }
-    }
+    // One ciphertext per recipient, bound to it by the KMS encryption context.
+    const encryptFor = async (context) => {
+      const response = await kms.send(new EncryptCommand({
+        KeyId: KMS_KEY_ID,
+        Plaintext: passwordBuffer,
+        EncryptionContext: { ...context, purpose: 'password-manager' },
+      }));
+      return { ...context, encryptedPassword: arrayBufferToBase64(response.CiphertextBlob) };
+    };
 
-    if (shareWithGroups.length > 0) {
-      for (const groupId of shareWithGroups) {
-        const groupEncryptParams = {
-          KeyId: KMS_KEY_ID,
-          Plaintext: passwordBuffer,
-          EncryptionContext: { groupId, purpose: 'password-manager' },
-        };
-        const groupKmsResponse = await kms.send(new EncryptCommand(groupEncryptParams));
-        result.sharedWith.groups.push({
-          groupId,
-          encryptedPassword: arrayBufferToBase64(groupKmsResponse.CiphertextBlob),
-        });
-      }
-    }
+    result.sharedWith.users = await Promise.all(shareWithUsers.map((userId) => encryptFor({ userId })));
+    result.sharedWith.groups = await Promise.all(shareWithGroups.map((groupId) => encryptFor({ groupId })));
 
     return JSON.stringify(result);
   } catch (error) {
@@ -124,7 +107,10 @@ export const encryptPassword = async (password, idToken, shareWithUsers = [], sh
   }
 };
 
-export const decryptPassword = async (encryptedData, idToken, encryptionContext = { purpose: "password-manager" }) => {
+const DEFAULT_ENCRYPTION_CONTEXT = Object.freeze({ purpose: "password-manager" });
+
+export const decryptPassword = async (encryptedData, idToken, requestedContext) => {
+  let encryptionContext = requestedContext ?? DEFAULT_ENCRYPTION_CONTEXT;
   try {
     let parsedData;
     if (typeof encryptedData === 'string' && (encryptedData.startsWith('{') || encryptedData.startsWith('['))) {

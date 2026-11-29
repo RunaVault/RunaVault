@@ -8,6 +8,61 @@ const poolData = {
 
 const cognito = new CognitoIdentityProviderClient({ region: poolData.region });
 
+const ATTRIBUTE_FIELDS = [
+  ["newUsername", "email"],
+  ["given_name", "given_name"],
+  ["family_name", "family_name"],
+];
+
+const buildUserAttributes = (body) =>
+  ATTRIBUTE_FIELDS
+    .filter(([field]) => body[field])
+    .map(([field, name]) => ({ Name: name, Value: body[field] }));
+
+// Users in FORCE_CHANGE_PASSWORD state (never logged in) cannot use
+// AdminResetUserPasswordCommand — it only works for CONFIRMED users.
+// For those users we re-issue a new temporary password instead.
+const resetUserPassword = async (username) => {
+  const userDetails = await cognito.send(new AdminGetUserCommand({
+    UserPoolId: poolData.userPoolId,
+    Username: username,
+  }));
+
+  if (userDetails.UserStatus === "FORCE_CHANGE_PASSWORD") {
+    // AdminCreateUser RESEND requires the email address as username
+    // (pool uses email as username_attributes), but the frontend may
+    // pass the sub (UUID). Extract the email from the user record.
+    const emailAttr = userDetails.UserAttributes?.find(a => a.Name === "email");
+    await cognito.send(new AdminCreateUserCommand({
+      UserPoolId: poolData.userPoolId,
+      Username: emailAttr?.Value || username,
+      MessageAction: "RESEND",
+    }));
+    return;
+  }
+
+  // CONFIRMED users: trigger the standard reset flow which sends
+  // a verification code to the user's email.
+  await cognito.send(new AdminResetUserPasswordCommand({
+    UserPoolId: poolData.userPoolId,
+    Username: username,
+  }));
+};
+
+const editUser = async (body) => {
+  const userAttributes = buildUserAttributes(body);
+  if (userAttributes.length > 0) {
+    await cognito.send(new AdminUpdateUserAttributesCommand({
+      UserPoolId: poolData.userPoolId,
+      Username: body.username,
+      UserAttributes: userAttributes,
+    }));
+  }
+  if (body.password) {
+    await resetUserPassword(body.username);
+  }
+};
+
 export const handler = async (event) => {
   try {
     const token = getAuthToken(event);
@@ -18,88 +73,21 @@ export const handler = async (event) => {
       return formatResponse(403, { message: "Forbidden: Only Admin users can perform this action" });
     }
 
-    const { username, deleteUser, editUser, newUsername, given_name, family_name, password } = parseBody(event.body);
-    if (!username) {
+    const body = parseBody(event.body);
+    if (!body.username) {
       return formatResponse(400, { message: "Username is required" });
     }
 
-    if (deleteUser) {
-      const command = new AdminDeleteUserCommand({
+    if (body.deleteUser) {
+      await cognito.send(new AdminDeleteUserCommand({
         UserPoolId: poolData.userPoolId,
-        Username: username,
-      });
-      await cognito.send(command);
+        Username: body.username,
+      }));
       return formatResponse(200, { message: "User deleted successfully" });
     }
 
-    if (editUser) {
-      const userAttributes = [];
-      
-      if (newUsername) {
-        userAttributes.push({ 
-          Name: "email", 
-          Value: newUsername 
-        });
-      }
-      
-      if (given_name) {
-        userAttributes.push({ 
-          Name: "given_name", 
-          Value: given_name 
-        });
-      }
-      
-      if (family_name) {
-        userAttributes.push({ 
-          Name: "family_name", 
-          Value: family_name 
-        });
-      }
-      
-      if (userAttributes.length > 0) {
-        const updateCommand = new AdminUpdateUserAttributesCommand({
-          UserPoolId: poolData.userPoolId,
-          Username: username,
-          UserAttributes: userAttributes,
-        });
-        await cognito.send(updateCommand);
-      }
-      
-      if (password) {
-        // Users in FORCE_CHANGE_PASSWORD state (never logged in) cannot use
-        // AdminResetUserPasswordCommand — it only works for CONFIRMED users.
-        // For those users we re-issue a new temporary password instead.
-        const getUserCommand = new AdminGetUserCommand({
-          UserPoolId: poolData.userPoolId,
-          Username: username,
-        });
-        const userDetails = await cognito.send(getUserCommand);
-        const userStatus = userDetails.UserStatus;
-
-        if (userStatus === "FORCE_CHANGE_PASSWORD") {
-          // AdminCreateUser RESEND requires the email address as username
-          // (pool uses email as username_attributes), but the frontend may
-          // pass the sub (UUID). Extract the email from the user record.
-          const emailAttr = userDetails.UserAttributes?.find(a => a.Name === "email");
-          const emailUsername = emailAttr?.Value || username;
-
-          const resendCommand = new AdminCreateUserCommand({
-            UserPoolId: poolData.userPoolId,
-            Username: emailUsername,
-            MessageAction: "RESEND",
-          });
-          await cognito.send(resendCommand);
-        } else {
-          // CONFIRMED users: trigger the standard reset flow which sends
-          // a verification code to the user's email.
-          const passwordCommand = new AdminResetUserPasswordCommand({
-            UserPoolId: poolData.userPoolId,
-            Username: username,
-          });
-          await cognito.send(passwordCommand);
-        }
-      }
-      
+    if (body.editUser) {
+      await editUser(body);
       return formatResponse(200, { message: "User updated successfully" });
     }
 
@@ -108,8 +96,8 @@ export const handler = async (event) => {
   } catch (error) {
     console.error("Error:", error.message);
     const statusCode = error.message.includes("Unauthorized") ? 401 : 500;
-    return formatResponse(statusCode, { 
-      message: error.message || "Internal Server Error" 
+    return formatResponse(statusCode, {
+      message: error.message || "Internal Server Error"
     });
   }
 };

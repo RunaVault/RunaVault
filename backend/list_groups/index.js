@@ -8,28 +8,23 @@ const poolData = {
 
 const cognito = new CognitoIdentityProviderClient({ region: poolData.region });
 
+// Follow NextToken pagination recursively so each page is requested in order.
+const listAllGroups = async (nextToken) => {
+  const response = await cognito.send(new ListGroupsCommand({
+    UserPoolId: poolData.userPoolId,
+    Limit: 60,
+    ...(nextToken && { NextToken: nextToken }),
+  }));
+  const groups = response.Groups.map(group => ({ GroupName: group.GroupName }));
+  return response.NextToken ? groups.concat(await listAllGroups(response.NextToken)) : groups;
+};
+
 export const handler = async (event) => {
   try {
     const token = getAuthToken(event);
     await verifyToken(token);
 
-    const params = {
-      UserPoolId: poolData.userPoolId,
-      Limit: 60,
-    };
-
-    let groups = [];
-    let nextToken = null;
-
-    do {
-      if (nextToken) params.NextToken = nextToken;
-
-      const command = new ListGroupsCommand(params);
-      const response = await cognito.send(command);
-      groups = groups.concat(response.Groups.map(group => ({ GroupName: group.GroupName })));
-      nextToken = response.NextToken;
-    } while (nextToken);
-
+    const groups = await listAllGroups();
     groups.sort((a, b) => a.GroupName.localeCompare(b.GroupName));
 
     return formatResponse(200, {

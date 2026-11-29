@@ -88,6 +88,103 @@ const formatTags = (tags) => {
   return tags.join(", ");
 };
 
+const Pagination = ({ totalPages, currentPage, onPageChange, totalItems, itemsPerPage }) => {
+  if (totalPages <= 1) return null;
+  const pageNumbers = [];
+  const visiblePages = 5;
+  let startPage = Math.max(1, currentPage - Math.floor(visiblePages / 2));
+  let endPage = Math.min(totalPages, startPage + visiblePages - 1);
+  if (endPage - startPage + 1 < visiblePages) {
+    startPage = Math.max(1, endPage - visiblePages + 1);
+  }
+  for (let i = startPage; i <= endPage; i++) {
+    pageNumbers.push(i);
+  }
+  const startItem = (currentPage - 1) * itemsPerPage + 1;
+  const endItem = Math.min(currentPage * itemsPerPage, totalItems);
+  return (
+    <div className="d-flex flex-column align-items-center my-3">
+      <div className="pagination-info text-muted mb-2">
+        {startItem}-{endItem} of {totalItems} records
+      </div>
+      <ul className="pagination">
+        <li className={`page-item ${currentPage === 1 ? 'disabled' : ''}`}>
+          <button
+            className="page-link"
+            onClick={() => onPageChange(currentPage - 1)}
+            disabled={currentPage === 1}
+          >
+            <FontAwesomeIcon icon={faChevronLeft} />
+          </button>
+        </li>
+        {startPage > 1 && (
+          <>
+            <li className="page-item">
+              <button className="page-link" onClick={() => onPageChange(1)}>1</button>
+            </li>
+            {startPage > 2 && (
+              <li className="page-item disabled">
+                <span className="page-link">...</span>
+              </li>
+            )}
+          </>
+        )}
+        {pageNumbers.map(number => (
+          <li key={number} className={`page-item ${currentPage === number ? 'active' : ''}`}>
+            <button className="page-link" onClick={() => onPageChange(number)}>
+              {number}
+            </button>
+          </li>
+        ))}
+        {endPage < totalPages && (
+          <>
+            {endPage < totalPages - 1 && (
+              <li className="page-item disabled">
+                <span className="page-link">...</span>
+              </li>
+            )}
+            <li className="page-item">
+              <button className="page-link" onClick={() => onPageChange(totalPages)}>
+                {totalPages}
+              </button>
+            </li>
+          </>
+        )}
+        <li className={`page-item ${currentPage === totalPages ? 'disabled' : ''}`}>
+          <button
+            className="page-link"
+            onClick={() => onPageChange(currentPage + 1)}
+            disabled={currentPage === totalPages}
+          >
+            <FontAwesomeIcon icon={faChevronRight} />
+          </button>
+        </li>
+      </ul>
+    </div>
+  );
+};
+
+const getCacheKey = (mode, group) => {
+  if (mode === "sharedWithMe") return "sharedWithMe";
+  return group ? `group_${group}` : "mySecrets";
+};
+
+const SORT_ACCESSORS = {
+  favorite: (secret) => secret.favorite || 0,
+  site: (secret) => secret.baseSite.toLowerCase(),
+  username: (secret) => secret.username.toLowerCase(),
+  date: (secret) => (secret.last_modified ? new Date(secret.last_modified).getTime() : 0),
+};
+
+const compareValues = (x, y) => (typeof x === "string" ? x.localeCompare(y) : x - y);
+
+const sortSecrets = (secrets, field, direction) => {
+  const accessor = SORT_ACCESSORS[field];
+  if (!accessor) return [...secrets];
+  const sign = direction === "desc" ? -1 : 1;
+  return [...secrets].sort((a, b) => sign * compareValues(accessor(a), accessor(b)));
+};
+
 function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSecretsData }) {
   const { users, fetchUsers, fetchSecrets } = useAppContext();
   const [secretsCache, setSecretsCache] = useState({});
@@ -123,7 +220,6 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
   const [currentPage, setCurrentPage] = useState(1);
   const [directoryPages, setDirectoryPages] = useState({});
   const [itemsPerPage] = useState(50);
-  const [userFilter, setUserFilter] = useState("");
   const [filteredAvailableUsers, setFilteredAvailableUsers] = useState([]);
   const [sortField, setSortField] = useState("favorite");
   const [sortDirection, setSortDirection] = useState("desc");
@@ -179,7 +275,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
   };
 
   const fetchSecretsData = useCallback(async (forceRefresh = false) => {
-    const cacheKey = mode === "sharedWithMe" ? "sharedWithMe" : group ? `group_${group}` : "mySecrets";
+    const cacheKey = getCacheKey(mode, group);
     const cachedData = secretsCache[cacheKey];
 
     if (!forceRefresh && cachedData !== undefined) {
@@ -272,7 +368,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
   }, [idToken]);
 
   useEffect(() => {
-    const cacheKey = mode === "sharedWithMe" ? "sharedWithMe" : group ? `group_${group}` : "mySecrets";
+    const cacheKey = getCacheKey(mode, group);
     
     if (secretsData && secretsCache[cacheKey] === undefined) {
       const sortedSecrets = prepareSecrets(secretsData.secrets || [], { mode, group, userId: getUserIdFromToken(idToken) });
@@ -318,30 +414,6 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
     setCurrentPage(pageNumber);
   };
 
-  const sortSecrets = (secrets, field, direction) => {
-    return [...secrets].sort((a, b) => {
-      if (field === "favorite") {
-        return direction === "desc" ? (b.favorite || 0) - (a.favorite || 0) : (a.favorite || 0) - (b.favorite || 0);
-      } 
-      else if (field === "site") {
-        return direction === "desc" 
-          ? b.baseSite.toLowerCase().localeCompare(a.baseSite.toLowerCase()) 
-          : a.baseSite.toLowerCase().localeCompare(b.baseSite.toLowerCase());
-      } 
-      else if (field === "username") {
-        return direction === "desc" 
-          ? b.username.toLowerCase().localeCompare(a.username.toLowerCase()) 
-          : a.username.toLowerCase().localeCompare(b.username.toLowerCase());
-      } 
-      else if (field === "date") {
-        const dateA = a.last_modified ? new Date(a.last_modified).getTime() : 0;
-        const dateB = b.last_modified ? new Date(b.last_modified).getTime() : 0;
-        return direction === "desc" ? dateB - dateA : dateA - dateB;
-      }
-      return 0;
-    });
-  };
-
   const handleSort = (field) => {
     setError(null);
     if (sortField === field) {
@@ -362,7 +434,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
   };
 
   useEffect(() => {
-    const cacheKey = mode === "sharedWithMe" ? "sharedWithMe" : group ? `group_${group}` : "mySecrets";
+    const cacheKey = getCacheKey(mode, group);
     const cachedSecrets = secretsCache[cacheKey] || [];
     
     const sorted = sortSecrets([...cachedSecrets], sortField, sortDirection);
@@ -370,7 +442,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
   }, [sortField, sortDirection]);
 
   const applyFilters = useCallback(() => {
-    const cacheKey = mode === "sharedWithMe" ? "sharedWithMe" : group ? `group_${group}` : "mySecrets";
+    const cacheKey = getCacheKey(mode, group);
     const cachedSecrets = secretsCache[cacheKey] || [];
     let filtered = [...cachedSecrets];
 
@@ -534,7 +606,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
 
       if (!response.ok) throw new Error("Failed to delete secret");
 
-      const cacheKey = mode === "sharedWithMe" ? "sharedWithMe" : group ? `group_${group}` : "mySecrets";
+      const cacheKey = getCacheKey(mode, group);
       setSecretsCache(prev => ({
         ...prev,
         [cacheKey]: prev[cacheKey].filter(s =>
@@ -633,7 +705,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
       if (!response.ok) throw new Error("Failed to toggle favorite");
 
       const updatedSecret = await response.json();
-      const cacheKey = mode === "sharedWithMe" ? "sharedWithMe" : group ? `group_${group}` : "mySecrets";
+      const cacheKey = getCacheKey(mode, group);
 
       setSecretsCache(prev => ({
         ...prev,
@@ -730,7 +802,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
 
       const updatedSecret = (await response.json()).secret;
       const { baseSite, displaySubdirectory } = parseSite(updatedSecret.site, updatedSecret.subdirectory);
-      const cacheKey = mode === "sharedWithMe" ? "sharedWithMe" : group ? `group_${group}` : "mySecrets";
+      const cacheKey = getCacheKey(mode, group);
 
       if (isSubdirectoryChanged) {
         setSecretsCache(prev => {
@@ -917,9 +989,8 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
       }
 
       const data = await response.json();
-      console.log('Share directory success response:', data);
       const updatedSecrets = data.secrets;
-      const cacheKey = mode === "sharedWithMe" ? "sharedWithMe" : group ? `group_${group}` : "mySecrets";
+      const cacheKey = getCacheKey(mode, group);
 
       setSecretsCache(prev => {
         const updatedCache = {...prev};
@@ -1000,103 +1071,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
     setDirectoryPages(prev => ({ ...prev, [dir]: pageNumber }));
   };
 
-  const Pagination = ({ totalPages, currentPage, onPageChange, totalItems }) => {
-    if (totalPages <= 1) return null;
-    const pageNumbers = [];
-    const visiblePages = 5;
-    let startPage = Math.max(1, currentPage - Math.floor(visiblePages / 2));
-    let endPage = Math.min(totalPages, startPage + visiblePages - 1);
-    if (endPage - startPage + 1 < visiblePages) {
-      startPage = Math.max(1, endPage - visiblePages + 1);
-    }
-    for (let i = startPage; i <= endPage; i++) {
-      pageNumbers.push(i);
-    }
-    const startItem = (currentPage - 1) * itemsPerPage + 1;
-    const endItem = Math.min(currentPage * itemsPerPage, totalItems);
-    return (
-      <div className="d-flex flex-column align-items-center my-3">
-        <div className="pagination-info text-muted mb-2">
-          {startItem}-{endItem} of {totalItems} records
-        </div>
-        <ul className="pagination">
-          <li className={`page-item ${currentPage === 1 ? 'disabled' : ''}`}>
-            <button
-              className="page-link"
-              onClick={() => onPageChange(currentPage - 1)}
-              disabled={currentPage === 1}
-            >
-              <FontAwesomeIcon icon={faChevronLeft} />
-            </button>
-          </li>
-          {startPage > 1 && (
-            <>
-              <li className="page-item">
-                <button className="page-link" onClick={() => onPageChange(1)}>1</button>
-              </li>
-              {startPage > 2 && (
-                <li className="page-item disabled">
-                  <span className="page-link">...</span>
-                </li>
-              )}
-            </>
-          )}
-          {pageNumbers.map(number => (
-            <li key={number} className={`page-item ${currentPage === number ? 'active' : ''}`}>
-              <button className="page-link" onClick={() => onPageChange(number)}>
-                {number}
-              </button>
-            </li>
-          ))}
-          {endPage < totalPages && (
-            <>
-              {endPage < totalPages - 1 && (
-                <li className="page-item disabled">
-                  <span className="page-link">...</span>
-                </li>
-              )}
-              <li className="page-item">
-                <button className="page-link" onClick={() => onPageChange(totalPages)}>
-                  {totalPages}
-                </button>
-              </li>
-            </>
-          )}
-          <li className={`page-item ${currentPage === totalPages ? 'disabled' : ''}`}>
-            <button
-              className="page-link"
-              onClick={() => onPageChange(currentPage + 1)}
-              disabled={currentPage === totalPages}
-            >
-              <FontAwesomeIcon icon={faChevronRight} />
-            </button>
-          </li>
-        </ul>
-      </div>
-    );
-  };
 
-  const filterUsers = useCallback((query) => {
-    if (!query.trim()) {
-      setFilteredAvailableUsers(availableUsers);
-      return;
-    }
-    const lowercasedQuery = query.toLowerCase().trim();
-    const filtered = availableUsers.filter(user =>
-      user.label.toLowerCase().includes(lowercasedQuery) ||
-      user.email?.toLowerCase().includes(lowercasedQuery) ||
-      user.given_name?.toLowerCase().includes(lowercasedQuery) ||
-      user.family_name?.toLowerCase().includes(lowercasedQuery)
-    );
-    setFilteredAvailableUsers(filtered);
-  }, [availableUsers]);
-
-  const handleUserFilterChange = (e) => {
-    setError(null);
-    const query = e.target.value;
-    setUserFilter(query);
-    filterUsers(query);
-  };
 
   useEffect(() => {
     setFilteredAvailableUsers(availableUsers);
@@ -1122,15 +1097,14 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
         <td                            
           className="clickable-cell"                            
         >
-          <div className="cell-content position-relative"
-          onClick={(e) => handleCopy("site", secret, e)}
-          onKeyDown={handleActivationKey((e) => handleCopy("site", secret, e))}
-          role="button"
-          tabIndex={0}
-          title={`${secret.baseSite}\nClick to copy`}
+          <button
+            type="button"
+            className="cell-content cell-button position-relative"
+            onClick={(e) => handleCopy("site", secret, e)}
+            title={`${secret.baseSite}\nClick to copy`}
           >
             {secret.baseSite.replace(/^https?:\/\//, '')}
-          </div>
+          </button>
           {copyNotification?.field === "site" && copyNotification?.site === `${secret.user_id}-${secret.site}-${secret.displaySubdirectory || ''}` && (
             <span className="item-copy-notification">Copied!</span>
           )}
@@ -1171,12 +1145,10 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
           )}
         </td>
         <td>
-          <div
-            className="password-container position-relative clickable-cell"
+          <button
+            type="button"
+            className="password-container cell-button position-relative clickable-cell"
             onClick={(e) => handleCopy("password", secret, e)}
-            onKeyDown={handleActivationKey((e) => handleCopy("password", secret, e))}
-            role="button"
-            tabIndex={0}
             title="Click to copy"
           >
             {visiblePasswords[`${secret.user_id}-${secret.site}-${secret.displaySubdirectory || ''}`] ? (
@@ -1184,7 +1156,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
             ) : (
               <span className="spoiler">••••••••</span>
             )}
-          </div>
+          </button>
           {copyNotification?.field === "password" && copyNotification?.site === `${secret.user_id}-${secret.site}-${secret.displaySubdirectory || ''}` && (
             <span className="item-copy-notification">Copied!</span>
           )}
@@ -1299,6 +1271,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
                 </table>
               </div>
               <Pagination
+                itemsPerPage={itemsPerPage}
                 totalPages={paginationInfo.totalPages}
                 currentPage={currentPage}
                 onPageChange={changePage}
@@ -1319,14 +1292,19 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
 
             return (
               <div key={dir} className="directory mb-3">
-                <div className="directory-header p-2 d-flex justify-content-between align-items-center" onClick={() => toggleDirectory(dir)} onKeyDown={handleActivationKey(() => toggleDirectory(dir))} role="button" tabIndex={0} aria-expanded={!!expandedDirs[dir]}>
-                  <div className="d-flex align-items-center">
+                <div className="directory-header p-2 d-flex justify-content-between align-items-center">
+                  <button
+                    type="button"
+                    className="directory-toggle"
+                    onClick={() => toggleDirectory(dir)}
+                    aria-expanded={!!expandedDirs[dir]}
+                  >
                     <FontAwesomeIcon
                       icon={expandedDirs[dir] ? faFolderOpen : faFolder}
                       className="folder-icon me-2"
                     />
                     <span>{dir} ({dirSecrets.length})</span>
-                  </div>
+                  </button>
                   {mode !== "sharedWithMe" && dirSecrets.some(secret => secret.user_id === getUserIdFromToken(idToken)) && (
                     <button
                       className="btn view-button share-directory-button"
@@ -1368,6 +1346,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
                       </table>
                     </div>
                     <Pagination
+                itemsPerPage={itemsPerPage}
                       totalPages={dirPaginationInfo.totalPages}
                       currentPage={currentDirPage}
                       onPageChange={(pageNumber) => changeDirectoryPage(dir, pageNumber)}
@@ -1384,7 +1363,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
       {deleteConfirmation && (
         <div className="modal-overlay d-flex justify-content-center align-items-center">
           <div className="modal modal-delete p-4 text-center">
-            <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
               <g id="SVGRepo_bgCarrier" strokeWidth="0"></g>
               <g id="SVGRepo_tracerCarrier" strokeLinecap="round" strokeLinejoin="round"></g>
               <g id="SVGRepo_iconCarrier">
@@ -1495,7 +1474,7 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
                   value={editShareWithUsers}
                   onChange={(selected) => setEditShareWithUsers(selected || [])}
                   placeholder="Select or type name/email"
-                  noOptionsMessage={() => userFilter ? "No users found" : "No users available"}
+                  noOptionsMessage={() => "No users available"}
                   isLoading={loading}
                   isDisabled={loading || !!error}
                 />
@@ -1522,8 +1501,9 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
                   <div className="mb-3">
                     {editShareWithGroups.map(group => (
                       <div key={group.value} className="permission-row d-flex align-items-center mb-2">
-                        <label className="me-2">"{group.label}" Members' Role:</label>
+                        <label htmlFor={`edit-role-${group.value}`} className="me-2">"{group.label}" Members' Role:</label>
                         <Select
+                          inputId={`edit-role-${group.value}`}
                           options={[
                             { value: "viewer", label: "Viewer" },
                             { value: "editor", label: "Editor" }
@@ -1611,8 +1591,9 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
           <div className="edit-dialog edit-dialog-share p-4">
             <h3 className="mb-3 share-dir-name">Share Directory: {shareDirectory}</h3>
             <div className="mb-3">
-              <label className="form-label">Share with Users</label>
+              <label htmlFor="share-dir-users" className="form-label">Share with Users</label>
               <Select
+                inputId="share-dir-users"
                 isMulti
                 name="share-dir-users"
                 options={filteredAvailableUsers}
@@ -1621,14 +1602,15 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
                 value={shareDirUsers}
                 onChange={(selected) => setShareDirUsers(selected || [])}
                 placeholder="Select or type name/email"
-                noOptionsMessage={() => userFilter ? "No users found" : "No users available"}
+                noOptionsMessage={() => "No users available"}
                 isLoading={loading}
                 isDisabled={loading || !!error}
               />
             </div>
             <div className="mb-3">
-              <label className="form-label">Share with Groups</label>
+              <label htmlFor="share-dir-groups" className="form-label">Share with Groups</label>
               <Select
+                inputId="share-dir-groups"
                 isMulti
                 name="share-dir-groups"
                 options={availableGroups}
@@ -1651,8 +1633,9 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
                 <h5 className="mb-2">Group Permissions</h5>
                 {shareDirGroups.map(group => (
                   <div key={group.value} className="permission-row d-flex align-items-center mb-2">
-                    <label className="me-2">{group.label} Role:</label>
+                    <label htmlFor={`share-dir-role-${group.value}`} className="me-2">{group.label} Role:</label>
                     <Select
+                      inputId={`share-dir-role-${group.value}`}
                       options={[
                         { value: "viewer", label: "Viewer" },
                         { value: "editor", label: "Editor" }

@@ -36,6 +36,11 @@ jobs:
         if: ${{ !cancelled() && hashFiles('backend/coverage/lcov.info') != '' }}
         run: sed -i 's#^SF:#SF:backend/#' backend/coverage/lcov.info
 
+      # Ignored rules:
+      # - javascript:S6859 (absolute import): Lambdas must import the shared layer from /opt/utils.js,
+      #   which is where AWS mounts Lambda layers at runtime.
+      # - terraform:S6258 (logging) in frontend.tf: access-logging the log bucket itself is circular, and
+      #   CloudFront standard logging is intentionally off to keep costs low for small self-hosted deployments.
       - name: Analyze with SonarCloud
         # Still analyze when tests fail so findings are reported; test.yml gates on test results
         if: ${{ !cancelled() }}
@@ -51,3 +56,8 @@ jobs:
             -Dsonar.exclusions=**/node_modules/**,**/coverage/**,frontend/build/**,backend/__tests__/**
             -Dsonar.javascript.lcov.reportPaths=backend/coverage/lcov.info
             -Dsonar.coverage.exclusions=frontend/**,terraform/**,.github/**
+            -Dsonar.issue.ignore.multicriteria=layerImport,cfLogging
+            -Dsonar.issue.ignore.multicriteria.layerImport.ruleKey=javascript:S6859
+            -Dsonar.issue.ignore.multicriteria.layerImport.resourceKey=backend/*/index.js
+            -Dsonar.issue.ignore.multicriteria.cfLogging.ruleKey=terraform:S6258
+            -Dsonar.issue.ignore.multicriteria.cfLogging.resourceKey=terraform/modules/frontend.tf

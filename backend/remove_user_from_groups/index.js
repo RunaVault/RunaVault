@@ -24,14 +24,13 @@ export const handler = async (event) => {
       return formatResponse(400, { message: "Username and at least one group are required" });
     }
 
-    for (const groupName of groups) {
-      const command = new AdminRemoveUserFromGroupCommand({
+    await Promise.all(groups.map((groupName) =>
+      cognito.send(new AdminRemoveUserFromGroupCommand({
         UserPoolId: poolData.userPoolId,
         Username: username,
         GroupName: groupName,
-      });
-      await cognito.send(command);
-    }
+      }))
+    ));
 
     const requiresSessionUpdate = username === currentUser || 
                                 username === decodedToken.email || 

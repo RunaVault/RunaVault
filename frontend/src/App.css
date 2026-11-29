@@ -3,17 +3,19 @@
   display: flex;
   flex-direction: column;
   background-color: #f5f7f9;
+  font-family: 'Geist Sans', sans-serif;
+  font-size: 97%;
 }
 
 .header {
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
   gap: 15px;
-  padding: 10px 20px;
   background-color: #f5f7f9;
   border-bottom: 1px solid #e1e4e8;
-  box-shadow: 0 0px 0px rgba(0, 0, 0, 0.05);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 20px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
 }
 
 .secrets-table .table-fixed td.actions-column .d-flex {
@@ -50,8 +52,13 @@
 }
 
 .btn.logout {
-  background-color: #e53935;
+  background-color: #d32f2f;
   color: white;
+  border-radius: calc(0.5rem - 2px);
+  padding-top: .5rem;
+  padding-bottom: 0.5rem;
+  padding-left: 1rem;
+  padding-right: 1rem;
 }
 
 .btn.logout:hover {
@@ -68,8 +75,8 @@
 /* Аутентифікаційний контейнер */
 .auth-container {
   background-color: white;
-  border-radius: 8px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 4px 12px #0003;
+  border-radius: calc(0.75rem - 2px);
 }
 
 .dropdown-up .css-1nmdiq5-menu {
@@ -94,6 +101,8 @@
   padding-left: 66px;
   min-height: 50px;
   margin: 10px;
+  border-bottom-color: inherit;
+  border-radius: calc(0.75rem - 2px);
 }
 
 .group-tabs.expanded {
@@ -125,7 +134,7 @@
 .tab-button {
   font-weight: 500;
   color: #586069;
-  transition: all 0.2s;
+  transition: background-color 0.2s, color 0.2s, border-color 0.2s;
   max-width: 300px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -133,6 +142,7 @@
   background: #38383800;
   border: none;
   padding: .5rem 1rem;
+  border-radius: calc(0.75rem - 2px);
 }
 
 .tab-button:hover {
@@ -142,6 +152,7 @@
 .tab-button.active {
   color: white;
   background-color: #0366d6;
+  border-radius: calc(0.5rem - 2px);
 }
 
 .secrets-table .table-fixed {
@@ -151,6 +162,8 @@
   overflow: hidden;
   width: 100%;
   min-width: 1200px;
+  border: 0px solid #ebebec;
+  margin-bottom: 0rem;
 }
 
 .secrets-table .table-fixed th,
@@ -284,16 +297,18 @@
 
 .btn.edit-button {
   background-color: #ffa500;
-  color: white;
+  color: #212529;
 }
 
 .btn.edit-button:hover {
   background-color: #e69500;
+  color: #212529;
 }
 
 .btn.delete-button {
-  background-color: #e53935;
+  background-color: #d32f2f;
   color: white;
+  border-radius: calc(.5rem - 2px);
 }
 
 .btn.delete-button:hover {
@@ -312,7 +327,7 @@
 }
 
 .btn.close-button {
-  background-color: #e53935;
+  background-color: #d32f2f;
   color: white;
   width: 36px;
   height: 36px;
@@ -320,6 +335,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  border-radius: calc(0.5rem - 2px);
+  padding-top: 1px;
 }
 
 .btn.close-button:hover {
@@ -336,7 +353,7 @@
 }
 
 .add-secret-btn {
-  background-color: #4caf50;
+  background-color: #2e7d32;
   color: white!important;
   width: 44px;
   height: 44px;
@@ -353,7 +370,7 @@
 }
 
 .add-secret-btn:hover {
-  background-color: #45a049;
+  background-color: #1b5e20;
 }
 
 /* Форма створення секретів */
@@ -362,6 +379,7 @@
   border-left: 4px solid #ff9800;
   max-height: 80vh;
   overflow-y: auto;
+  border-radius: calc(0.75rem - 2px);
 }
 
 /* Оверлей для модальних вікон */
@@ -388,6 +406,13 @@ body:has(.modal-overlay) {
 
 .background-canvas{
   filter: invert(1);
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  background-color: #000;
 }
 
 /* Діалог редагування */
@@ -404,13 +429,13 @@ body:has(.modal-overlay) {
 /* Панель адміністратора */
 .admin-panel-container {
   background-color: white;
-  border-radius: 8px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
   max-height: 85vh;
   overflow-y: auto;
   width: 90%;
   max-width: 1000px;
   padding: 20px;
+  border-radius: calc(.75rem - 2px);
 }
 
 .admin-panel-container .col-md-7 {
@@ -448,7 +473,7 @@ body:has(.modal-overlay) {
 
 .item-copy-notification {
   position: absolute;
-  background-color: #4caf50;
+  background-color: #2e7d32;
   color: white;
   padding: 2px 5px;
   border-radius: 3px;
@@ -502,12 +527,37 @@ body:has(.modal-overlay) {
   color: #ccc;
   cursor: not-allowed;
   pointer-events: auto;
-  border-color: #646464;
-  background-color: #646464;
+  border-color: #555555;
+  background-color: #555555;
 }
 
 .password-input .generate-password:hover {
   background-color: #0255b8;
+}
+
+.cell-button {
+  display: block;
+  width: 100%;
+  padding: 0 25px 0 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.directory-toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 .directory-header {
@@ -516,6 +566,8 @@ body:has(.modal-overlay) {
   justify-content: space-between;
   background-color: #f9f9f9;
   cursor: pointer;
+  border-radius: calc(0.75rem - 2px);
+  margin-left: 0px!important;
 }
 
 .folder-icon {
@@ -525,9 +577,9 @@ body:has(.modal-overlay) {
 .sharing-toggle.show {
   background-color: #0366d6;
   color: #fff;
-  margin-top: 33px;
-  height: 38px;
   width: 100%;
+  height: 37px;
+  margin-top: 32px;
 }
 
 .sharing-toggle.show:hover {
@@ -539,11 +591,9 @@ body:has(.modal-overlay) {
   margin-top: 33px;
   width: 100%;
   height: 36px;
-}
-
-.sharing-toggle.hide {
-  background-color: #e53935;
+  background-color: #d32f2f;
   color: white;
+  border-radius: calc(0.5rem - 2px);
 }
 
 .sharing-toggle.hide:hover {
@@ -552,17 +602,19 @@ body:has(.modal-overlay) {
 }
 
 .btn.save {
-  background-color: #4caf50;
+  background-color: #2e7d32;
   color: white;
+  border: 1px solid #ffffff00;
+  border-radius: calc(0.5rem - 2px);
 }
 
 .btn.save:hover {
-  background-color: #45a049;
+  background-color: #1b5e20;
   color: white;
 }
 
 .btn.delete-confirm {
-  background-color: #e53935;
+  background-color: #d32f2f;
   color: white;
 }
 
@@ -573,6 +625,8 @@ body:has(.modal-overlay) {
 .btn.cancel {
   background-color: #6c757d;
   color: white;
+  border-radius: calc(0.5rem - 2px);
+  border: 1px solid #ffffff00;
 }
 
 .btn.cancel:hover {
@@ -583,6 +637,7 @@ body:has(.modal-overlay) {
 .user-details {
   background-color: #fff;
   border: 1px solid #e1e4e8;
+  border-radius: calc(0.75rem - 2px);
 }
 
 .user-details p {
@@ -622,7 +677,6 @@ body:has(.modal-overlay) {
   left: 50%;
   transform: translate(-50%, -50%);
   background-color: white;
-  border-radius: 8px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
   width: 100%;
   max-width: 390px;
@@ -633,6 +687,7 @@ body:has(.modal-overlay) {
   box-sizing: border-box;
   display: block;
   height: fit-content;
+  border-radius: calc(0.75rem - 2px);
 }
 
 .confirmation-dialog {
@@ -689,11 +744,6 @@ img, svg {
   justify-content: center!important;
 }
 
-.modal .d-flex {
-  gap: 2rem;
-  padding: 25px 15px;
-}
-
 .confirmation-dialog .gap-3 {
   gap: 2rem !important;
 }
@@ -713,7 +763,7 @@ img, svg {
   justify-content: space-between;
   min-height: 38px;
   position: relative;
-  transition: 100ms;
+  transition: border-color 100ms, box-shadow 100ms;
   background-color: rgb(255, 255, 255);
   border-color: rgb(204, 204, 204);
   border-radius: 4px;
@@ -801,9 +851,9 @@ img, svg {
   white-space: nowrap;
   border-radius: 2px;
   color: rgb(51, 51, 51);
-  font-size: 12px;
-  padding: 3px 3px 3px 6px;
   box-sizing: border-box;
+  font-size: 12px;
+  padding: 6px 3px 5px 6px;
 }
 
 .css-v7duua {
@@ -843,19 +893,9 @@ img, svg {
   box-sizing: border-box;
 }
 
-.css-v7duua {
-  -webkit-box-align: center;
-  align-items: center;
-  display: flex;
-  border-radius: 2px;
-  padding-left: 4px;
-  padding-right: 4px;
-  box-sizing: border-box;
-}
-
 .css-v7duua:hover {
   background-color: rgb(255, 189, 173);
-  color: rgb(222, 53, 11);
+  color: #a32707;
 }
 
 .css-1xc3v61-indicatorContainer:hover {
@@ -951,7 +991,7 @@ img, svg {
   justify-content: space-between;
   min-height: 38px;
   position: relative;
-  transition: 100ms;
+  transition: border-color 100ms, box-shadow 100ms;
   background-color: rgb(255, 255, 255);
   border-color: rgb(38, 132, 255);
   border-radius: 4px;
@@ -968,19 +1008,6 @@ img, svg {
   margin-bottom: 1rem !important;
 }
 
-.css-1nmdiq5-menu {
-  top: 100%;
-  position: absolute;
-  width: 100%;
-  z-index: 1;
-  background-color: rgb(255, 255, 255);
-  border-radius: 4px;
-  box-shadow: rgba(0, 0, 0, 0.1) 0px 0px 0px 1px, rgba(0, 0, 0, 0.1) 0px 4px 11px;
-  margin-bottom: 8px;
-  margin-top: 8px;
-  box-sizing: border-box;
-}
-
 .css-1u9des2-indicatorSeparator, .css-894a34-indicatorSeparator {
   align-self: stretch;
   width: 1px;
@@ -992,6 +1019,7 @@ img, svg {
 
 .mb-3 {
   position: relative;
+  margin-bottom: 16px !important;
 }
 
 .sharing-options {
@@ -1027,7 +1055,7 @@ img, svg {
 .auth-container:has(.admin-panel-overlay) {
   background-color: #f5f7f9;
   border-radius: 0;
-  box-shadow: 0 0 0 #0000001a;
+  box-shadow: 0 0 0 #00000000;
 }
 
 .readonly-input {
@@ -1069,6 +1097,7 @@ img, svg {
 
 .share-directory-button {
   background-color: #4caf50;
+  padding: .6rem 0rem 0.5rem !important;
 }
 
 .modal-delete svg {
@@ -1079,10 +1108,6 @@ img, svg {
 
 .modal h4 {
   padding: 5px 0px 10px;
-}
-
-.mb-3 {
-  margin-bottom: 16px !important;
 }
 
 .user-attributes {
@@ -1097,11 +1122,8 @@ img, svg {
 }
 
 ::-webkit-scrollbar {
-  width: 6px;
-}
-
-::-webkit-scrollbar {
   height: 6px;
+  width: 6px;
 }
 ::-webkit-scrollbar-track {
   background: #68686800;
@@ -1310,7 +1332,7 @@ input:-webkit-autofill {
 .dark-mode .disabled>.page-link {
   background-color: #0f0f0f;
   border-color: #27272a;
-  color: #545454;
+  color: #808080;
 }
 
 .dark-mode .table-responsive {
@@ -1737,12 +1759,6 @@ input:-webkit-autofill {
 
 
 /* Стилі для кнопки перемикання теми */
-.header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 20px;
-}
 
 .left-side-header, .right-side-header {
   display: flex;
@@ -1781,14 +1797,14 @@ input:-webkit-autofill {
 
 /* Стилі для фонового canvas на сторінці авторизації */
 .login-page-container {
-  align-items: center;
   display: flex;
   justify-content: center;
+  align-items: center;
   min-height: 100vh;
   position: relative;
-  background-color: #09090b00!important;
-  margin-top: 0!important;
-  max-width: 0!important;
+  background-color: #09090b00 !important;
+  margin-top: 0 !important;
+  max-width: none !important;
 }
 
 .logo-header {
@@ -1799,64 +1815,10 @@ input:-webkit-autofill {
     margin-bottom: 1rem;
     letter-spacing: 2px;
 }
-
-.background-canvas {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  z-index: -1;
-  background-color: #000;
-}
-
-
-
-
-
-
-
-
-
-
-
-.app-wrapper {
-  font-family: 'Geist Sans', sans-serif;
-  font-size: 97%;
-}
-
-.header {
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
-}
-
-.auth-container {
-  box-shadow: 0 4px 12px #0003;
-  border-radius: calc(0.75rem - 2px);
-}
 .login-page-container .auth-container {
-  padding: 3.5rem !important;
-}
-
-.auth-container:has(.admin-panel-overlay) {
-  box-shadow: 0 0 0 #00000000;
-}
-
-.group-tabs {
-  border-bottom-color: inherit;
-  border-radius: calc(0.75rem - 2px);
-}
-
-.tab-button {
-  border-radius: calc(0.75rem - 2px);
-}
-
-.tab-button.active {
-  border-radius: calc(0.5rem - 2px);
-}
-
-.secrets-table .table-fixed {
-  border: 0px solid #ebebec;
-  margin-bottom: 0rem;
+  padding: 2rem !important;
+  max-width: 400px;
+  width: 100%;
 }
 
 .page-link:focus {
@@ -1870,10 +1832,6 @@ input:-webkit-autofill {
 
 .table-responsive {
   margin-bottom: 0rem;
-}
-
-.modal {
-  border-radius: calc(0.75rem - 2px);
 }
 
 .form-control {
@@ -1908,11 +1866,6 @@ h4.card-title.mb-3 {
   min-width: 900px;
 }
 
-.sharing-toggle.show {
-  height: 37px;
-  margin-top: 32px;
-}
-
 .tab-content {
   padding: 10px;
 }
@@ -1928,24 +1881,7 @@ textarea {
   border-radius: calc(0.5rem - 2px);
 }
 
-.css-9jq23d {
-  font-size: 12px;
-  padding: 6px 3px 5px 6px;
-}
-
-.user-details {
-  border-radius: calc(0.75rem - 2px);
-}
-
 .list-group {
-  border-radius: calc(0.75rem - 2px);
-}
-
-.admin-panel-container {
-  border-radius: calc(.75rem - 2px);
-}
-
-.create-secret-form {
   border-radius: calc(0.75rem - 2px);
 }
 
@@ -1967,25 +1903,6 @@ textarea {
 
 .directory-header:hover {
   background-color: #f2f2f2;
-}
-
-.sharing-toggle.hide {
-  border-radius: calc(0.5rem - 2px);
-}
-
-.btn.close-button {
-  border-radius: calc(0.5rem - 2px);
-  padding-top: 1px;
-}
-
-.btn.cancel {
-  border-radius: calc(0.5rem - 2px);
-  border: 1px solid #ffffff00;
-}
-
-.btn.save {
-  border: 1px solid #ffffff00;
-  border-radius: calc(0.5rem - 2px);
 }
 
 .btn-primary, 
@@ -2012,10 +1929,6 @@ textarea {
 
 .mb-2 {
   margin-bottom: 1rem !important;
-}
-
-.btn.delete-button {
-  border-radius: calc(.5rem - 2px);
 }
 
 .edit-dialog.p-4 {
@@ -2045,15 +1958,12 @@ textarea {
 }
 
 .modal .d-flex {
+  gap: 2rem;
   padding: 8px 15px;
 }
 
 .css-d7l1ni-option, .css-nkt5xy-option {
   border-radius: 6px;
-}
-
-.share-directory-button {
-  padding: .6rem 0rem 0.5rem !important;
 }
 
 .btn.user-info,
@@ -2073,39 +1983,16 @@ textarea {
   padding-left: 12px;
 }
 
-.btn.logout {
-  border-radius: calc(0.5rem - 2px);
-  padding-top: .5rem;
-  padding-bottom: 0.5rem;
-  padding-left: 1rem;
-  padding-right: 1rem;
-}
-
-.directory-header {
-  border-radius: calc(0.75rem - 2px);
-  margin-left: 0px!important;
-}
-
 .groups-list span {
   background-color: #e9e9e9;
-  padding: 6px;
   border-radius: calc(.5rem - 2px);
   margin-right: 5px;
-}
-
-::-webkit-scrollbar {
-  width: 6px;
-}
-::-webkit-scrollbar-track {
-  border-radius: calc(0.75rem - 2px);
-}
-::-webkit-scrollbar-thumb {
-  border-radius: calc(0.75rem - 2px);
-}
-
-.login-page-container {
-  max-width: 400px;
-  margin-top: 10%;
+  display: inline-block;
+  max-width: 300px;
+  overflow: hidden;
+  padding: 6px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .role-select input {
@@ -2240,22 +2127,6 @@ button.btn.btn-secondary {
 }
 
 /* Adjust existing login-page-container for better form alignment */
-.login-page-container {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  min-height: 100vh;
-  position: relative;
-  background-color: #09090b00 !important;
-  margin-top: 0 !important;
-  max-width: none !important; /* Allow full width */
-}
-
-.login-page-container .auth-container {
-  padding: 2rem !important; /* Reduced padding for better form fit */
-  max-width: 400px;
-  width: 100%;
-}
 
 /* Ensure dark mode logo-header is consistent */
 .dark-mode .logo-header {
@@ -2295,6 +2166,18 @@ button.btn.btn-secondary {
 
 .secret-code-container {
   margin-top: 1rem;
+}
+
+.multiline-message {
+  white-space: pre-line;
+}
+
+button.secret-code {
+  display: block;
+  width: 100%;
+  border: none;
+  color: inherit;
+  cursor: pointer;
 }
 
 .secret-code {
@@ -2375,15 +2258,6 @@ button.btn.btn-secondary {
 
 h3.mb-3 {
   margin-top: -5px;
-}
-
-.groups-list span {
-  display: inline-block;
-  max-width: 300px;
-  overflow: hidden;
-  padding: 6px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 

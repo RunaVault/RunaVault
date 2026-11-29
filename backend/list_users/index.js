@@ -8,81 +8,70 @@ const poolData = {
 
 const cognito = new CognitoIdentityProviderClient({ region: poolData.region });
 
+const attributeValue = (user, name) => user.Attributes.find((attr) => attr.Name === name)?.Value;
+
+const toUser = (user) => ({
+  username: user.Username,
+  email: attributeValue(user, "email") || "No email",
+  given_name: attributeValue(user, "given_name") || "",
+  family_name: attributeValue(user, "family_name") || "",
+});
+
+const fullName = (user) => `${user.given_name || ''} ${user.family_name || ''}`.trim();
+
+const userLabel = (user) => {
+  const name = fullName(user);
+  if (!user.email.includes('@') || !name) return user.email;
+  return `${name} (${user.email})`;
+};
+
+// Users with a name come first (sorted by name), then users sorted by email.
+const compareUsers = (a, b) => {
+  const nameA = fullName(a);
+  const nameB = fullName(b);
+  if (nameA && nameB) return nameA.localeCompare(nameB);
+  if (nameA) return -1;
+  if (nameB) return 1;
+  return a.email.localeCompare(b.email);
+};
+
+// Follow PaginationToken recursively so each page is requested in order.
+const listAllUsers = async (paginationToken) => {
+  const response = await cognito.send(new ListUsersCommand({
+    UserPoolId: poolData.userPoolId,
+    AttributesToGet: ["email", "given_name", "family_name"],
+    Limit: 60,
+    ...(paginationToken && { PaginationToken: paginationToken }),
+  }));
+  const users = response.Users.map(toUser);
+  return response.PaginationToken
+    ? users.concat(await listAllUsers(response.PaginationToken))
+    : users;
+};
+
 export const handler = async (event) => {
   try {
     const token = getAuthToken(event);
     await verifyToken(token);
 
-    const params = {
-      UserPoolId: poolData.userPoolId,
-      AttributesToGet: ["email", "given_name", "family_name"],
-      Limit: 60,
-    };
-
-    let users = [];
-    let paginationToken = null;
-
-    do {
-      if (paginationToken) {
-        params.PaginationToken = paginationToken;
-      }
-
-      const command = new ListUsersCommand(params);
-      const response = await cognito.send(command);
-      users = users.concat(
-        response.Users.map((user) => {
-          const email = user.Attributes.find((attr) => attr.Name === "email")?.Value || "No email";
-          const given_name = user.Attributes.find((attr) => attr.Name === "given_name")?.Value || "";
-          const family_name = user.Attributes.find((attr) => attr.Name === "family_name")?.Value || "";
-          
-          return {
-            username: user.Username,
-            email,
-            given_name,
-            family_name
-          };
-        })
-      );
-
-      paginationToken = response.PaginationToken;
-    } while (paginationToken);
+    const users = await listAllUsers();
 
     return formatResponse(200, {
       users: users
         .map((user) => ({
           value: user.username,
-          label: user.email.includes('@') ? 
-                 (user.given_name || user.family_name ? 
-                  `${user.given_name || ''} ${user.family_name || ''}`.trim() + ` (${user.email})` : 
-                  user.email) : 
-                 user.email,
+          label: userLabel(user),
           email: user.email,
           given_name: user.given_name,
           family_name: user.family_name
         }))
-        .sort((a, b) => {
-          if (!a.given_name && !a.family_name && !b.given_name && !b.family_name) {
-            return a.email.localeCompare(b.email);
-          }
-          
-          const nameA = `${a.given_name || ''} ${a.family_name || ''}`.trim();
-          const nameB = `${b.given_name || ''} ${b.family_name || ''}`.trim();
-          
-          if (nameA && nameB) {
-            return nameA.localeCompare(nameB);
-          }
-          
-          if (nameA) return -1;
-          if (nameB) return 1;
-          
-          return a.email.localeCompare(b.email);
-        }),
+        .sort(compareUsers),
     });
 
   } catch (error) {
     const statusCode = error.message.includes("Unauthorized") ? 401 : 500;
-    return formatResponse(statusCode, { 
-      message: error.message || "Internal Server Error" 
+    return formatResponse(statusCode, {
+      message: error.message || "Internal Server Error"
     });
   }
 };

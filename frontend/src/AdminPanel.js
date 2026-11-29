@@ -329,99 +329,94 @@ function AdminPanel({ accessToken, onClose, onSessionUpdate }) {
     }
   };
 
+  // Returns the field error to show, or null when the edit form is valid.
+  const validateEditUser = (user) => {
+    const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+    if (user.newUsername && !emailRegex.test(user.newUsername)) {
+      return { emailError: "Please enter a valid email using only Latin letters" };
+    }
+    if (user.given_name && !/^[a-zA-Z\s]+$/.test(user.given_name)) {
+      return { givenNameError: "First name can only contain Latin letters" };
+    }
+    if (user.family_name && !/^[a-zA-Z\s]+$/.test(user.family_name)) {
+      return { familyNameError: "Last name can only contain Latin letters" };
+    }
+    return null;
+  };
+
+  const updateUserAttributes = async (user) => {
+    const attributesProvided = user.newUsername || user.given_name || user.family_name || user.resetPassword;
+    if (!attributesProvided) return;
+
+    const updateResponse = await fetch(`${import.meta.env.VITE_API_GATEWAY_ENDPOINT}edit_users`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: user.value,
+        editUser: true,
+        newUsername: user.newUsername || undefined,
+        given_name: user.given_name || undefined,
+        family_name: user.family_name || undefined,
+        password: user.resetPassword ? "reset" : undefined
+      }),
+    });
+    if (!updateResponse.ok) throw new Error("Failed to update user attributes");
+  };
+
+  // Adds or removes the user from groups; resolves to whether the caller's session must refresh.
+  const changeUserGroups = async (username, groupOptions, { endpoint, method, errorMessage }) => {
+    if (groupOptions.length === 0) return false;
+    const response = await fetch(`${import.meta.env.VITE_API_GATEWAY_ENDPOINT}${endpoint}`, {
+      method,
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ username, groups: groupOptions.map(g => g.value) }),
+    });
+    if (!response.ok) throw new Error(errorMessage);
+    const data = await response.json();
+    return Boolean(data.requiresSessionUpdate);
+  };
+
+  const computeUpdatedGroups = (currentGroups, groupsToAdd, groupsToRemove) => {
+    const removeGroups = new Set(groupsToRemove.map(g => g.value));
+    const merged = new Set([...currentGroups, ...groupsToAdd.map(g => g.value)]);
+    return [...merged].filter(g => !removeGroups.has(g));
+  };
+
   const handleEditUser = async (e) => {
     e.preventDefault();
     setLoading(true);
     setError(null);
     setSuccess(null);
 
-    if (editUser.newUsername) {
-      const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
-      if (!emailRegex.test(editUser.newUsername)) {
-        setEditUser({ ...editUser, emailError: "Please enter a valid email using only Latin letters" });
-        setLoading(false);
-        return;
-      }
-    }
-
-    if (editUser.given_name && !/^[a-zA-Z\s]+$/.test(editUser.given_name)) {
-      setEditUser({ ...editUser, givenNameError: "First name can only contain Latin letters" });
+    const validationError = validateEditUser(editUser);
+    if (validationError) {
+      setEditUser({ ...editUser, ...validationError });
       setLoading(false);
       return;
     }
 
-    if (editUser.family_name && !/^[a-zA-Z\s]+$/.test(editUser.family_name)) {
-      setEditUser({ ...editUser, familyNameError: "Last name can only contain Latin letters" });
-      setLoading(false);
-      return;
-    }
-    
     try {
-      const userAttributesProvided = editUser.newUsername || editUser.given_name || 
-                                   editUser.family_name || editUser.resetPassword;
-      
-      if (userAttributesProvided) {
-        const updateResponse = await fetch(`${import.meta.env.VITE_API_GATEWAY_ENDPOINT}edit_users`, {
-          method: "PUT",
-          headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ 
-            username: editUser.value, 
-            editUser: true,
-            newUsername: editUser.newUsername || undefined,
-            given_name: editUser.given_name || undefined,
-            family_name: editUser.family_name || undefined,
-            password: editUser.resetPassword ? "reset" : undefined
-          }),
-        });
-        if (!updateResponse.ok) throw new Error("Failed to update user attributes");
-      }
-      
-      let needsSessionUpdate = false;
-      let updatedUserGroups = [...(userGroups[editUser.value] || [])];
-      
-      if (editUser.groupsToAdd.length > 0) {
-        const addResponse = await fetch(`${import.meta.env.VITE_API_GATEWAY_ENDPOINT}add_user_to_groups`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ username: editUser.value, groups: editUser.groupsToAdd.map(g => g.value) }),
-        });
-        if (!addResponse.ok) throw new Error("Failed to add user to groups");
-        
-        const addData = await addResponse.json();
-        if (addData.requiresSessionUpdate) {
-          needsSessionUpdate = true;
-        }
-        
-        const newGroups = editUser.groupsToAdd.map(g => g.value);
-        updatedUserGroups = [...new Set([...updatedUserGroups, ...newGroups])];
-      }
-      
-      if (editUser.groupsToRemove.length > 0) {
-        const removeResponse = await fetch(`${import.meta.env.VITE_API_GATEWAY_ENDPOINT}remove_user_from_groups`, {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ username: editUser.value, groups: editUser.groupsToRemove.map(g => g.value) }),
-        });
-        if (!removeResponse.ok) throw new Error("Failed to remove user from groups");
-        
-        const removeData = await removeResponse.json();
-        if (removeData.requiresSessionUpdate) {
-          needsSessionUpdate = true;
-        }
-        
-        const removeGroups = editUser.groupsToRemove.map(g => g.value);
-        updatedUserGroups = updatedUserGroups.filter(g => !removeGroups.includes(g));
-      }
-      
+      await updateUserAttributes(editUser);
+
+      const addedNeedsUpdate = await changeUserGroups(editUser.value, editUser.groupsToAdd, {
+        endpoint: "add_user_to_groups", method: "POST", errorMessage: "Failed to add user to groups",
+      });
+      const removedNeedsUpdate = await changeUserGroups(editUser.value, editUser.groupsToRemove, {
+        endpoint: "remove_user_from_groups", method: "DELETE", errorMessage: "Failed to remove user from groups",
+      });
+
+      const updatedUserGroups = computeUpdatedGroups(
+        userGroups[editUser.value] || [], editUser.groupsToAdd, editUser.groupsToRemove
+      );
       setUserGroups(prevGroups => ({
         ...prevGroups,
         [editUser.value]: updatedUserGroups
       }));
-      
-      if (needsSessionUpdate && onSessionUpdate) {
+
+      if ((addedNeedsUpdate || removedNeedsUpdate) && onSessionUpdate) {
         await onSessionUpdate();
       }
-      
+
       setSuccess("User updated successfully!");
       setEditUser(null);
       const usersResponse = await fetch(`${import.meta.env.VITE_API_GATEWAY_ENDPOINT}list_users`, {

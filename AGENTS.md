@@ -9,30 +9,32 @@ The application allows authenticated users to securely create, store, manage, an
 The main architecture is:
 
 ```text
-React/Vite Frontend
-        |
-        v
-CloudFront + S3
-        |
-        v
-API Gateway
-        |
-        v
-AWS Lambda
-   |         |
-   v         v
-DynamoDB   Cognito
-   |
-   v
-Encrypted Secrets
-
-Frontend
-   |
-   v
-Cognito Identity Pool
-   |
-   v
-AWS KMS
+                         Route 53 (example.com, api., auth.)  +  ACM certs
+                                          |
+Browser (React/Vite SPA) -----------------+
+  |
+  |-- load SPA ----------> CloudFront (HTTPS, geo restriction, security headers)
+  |                            |-- OAC --> S3 bucket (frontend/build, private, SSE)
+  |                            '---------> S3 logging bucket
+  |
+  |-- sign in ------------> Cognito User Pool (Hosted UI, MFA required, Admin group)
+  |
+  |-- ID token ----------> Cognito Identity Pool --> temporary IAM credentials
+  |-- Encrypt/Decrypt ---> KMS key (per-recipient encryption context; plaintext stays in browser)
+  |
+  '-- Bearer JWT + ciphertext --> API Gateway HTTP API (Cognito JWT authorizer, CORS, access logs)
+                                   |
+                                   v
+                     Lambda per route (Node.js 24, arm64) + layer /opt/utils.js
+                     (getAuthToken -> verifyToken -> parseBody -> formatResponse)
+                       |                                        |
+        secrets: create/get/list/edit/delete_secret,     admin: create_user, edit_users,
+                 share_directory                         list_users, list_user_groups,
+                       |                                 create/delete/list_groups,
+                       v                                 add/remove_user_*_groups
+        DynamoDB RunaVault_passwords                            |
+        (PK user_id, SK site[#subdirectory],                    v
+         GSIs: shared_with_groups, shared_with_users)    Cognito User Pool Admin* APIs
 ```
 
 Infrastructure is managed using Terraform.

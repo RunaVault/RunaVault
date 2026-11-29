@@ -9,6 +9,77 @@ import { v4 as uuidv4 } from 'uuid';
 const dynamoDB = new DynamoDBClient({});
 const TABLE_PREFIX = process.env.TABLE_PREFIX || "RunaVault_";
 
+const MAX_NOTES_LENGTH = 500;
+
+// Normalise the encrypted password payload to the string stored in DynamoDB.
+// Throws on malformed JSON so the handler can reply 400.
+const serializePassword = (rawPassword) => {
+  if (typeof rawPassword === "object" && rawPassword !== null) {
+    // Frontend sent a parsed object — serialize it back to a string for storage
+    return JSON.stringify(rawPassword);
+  }
+  if (typeof rawPassword !== "string") {
+    return JSON.stringify(rawPassword);
+  }
+  if (rawPassword.startsWith("{")) {
+    JSON.parse(rawPassword); // reject malformed JSON before storing it
+  }
+  return rawPassword;
+};
+
+const orNone = (list) => (Array.isArray(list) && list.length > 0 ? list : ["NONE"]);
+const withoutNone = (list) => (list[0] === "NONE" ? [] : list);
+
+// Write one item per share target (group or user) with a conditional put.
+const putShareItem = (userId, baseDynamoItem, baseCompositeKey, kind, target) => {
+  const compositeKey = `${baseCompositeKey}#${kind}:${target}`;
+  const dynamoItem = {
+    ...baseDynamoItem,
+    site: { S: compositeKey },
+    shared_with_groups: { S: kind === "group" ? target : "NONE" },
+    shared_with_users: { S: kind === "user" ? target : "NONE" },
+  };
+  return dynamoDB.send(
+    new PutItemCommand({
+      TableName: `${TABLE_PREFIX}passwords`,
+      Item: dynamoItem,
+      ConditionExpression: "attribute_not_exists(user_id) AND attribute_not_exists(site)",
+    })
+  ).catch((conditionError) => {
+    if (conditionError.name === "ConditionalCheckFailedException") {
+      throw new Error(`An item with user_id ${userId} and site ${compositeKey} already exists for ${kind} ${target}`);
+    }
+    throw conditionError;
+  });
+};
+
+const toResponseBody = (item, users, groups) => ({
+  site: item.site.S,
+  username: item.username.S,
+  password: item.password.S,
+  encrypted: item.encrypted.BOOL,
+  sharedWith: {
+    users: withoutNone(users),
+    groups: withoutNone(groups),
+    roles: Object.fromEntries(
+      Object.entries(item.shared_with_roles.M || {}).map(([k, v]) => [k, v.S])
+    ),
+  },
+  subdirectory: item.subdirectory.S,
+  notes: item.notes.S,
+  tags: item.tags.SS[0] === "NONE" ? [] : item.tags.SS,
+  favorite: item.favorite.BOOL,
+  version: Number.parseInt(item.version.N, 10),
+  last_modified: item.last_modified.S,
+  password_id: item.password_id.S,
+});
+
+const statusFromError = (error) => {
+  if (error.message.includes("Unauthorized")) return 401;
+  if (error.message.includes("not found")) return 404;
+  return 500;
+};
+
 export const handler = async (event) => {
   try {
     const token = getAuthToken(event);
@@ -32,7 +103,6 @@ export const handler = async (event) => {
         message: "Missing required parameters: site, username, and password are required",
       });
     }
-    const MAX_NOTES_LENGTH = 500;
     if (notes && notes.length > MAX_NOTES_LENGTH) {
       return formatResponse(400, {
         message: `Notes cannot exceed ${MAX_NOTES_LENGTH} characters`
@@ -40,15 +110,7 @@ export const handler = async (event) => {
     }
     let passwordString;
     try {
-      if (typeof rawPassword === "object" && rawPassword !== null) {
-        // Frontend sent a parsed object — serialize it back to a string for storage
-        passwordString = JSON.stringify(rawPassword);
-      } else if (typeof rawPassword === "string" && rawPassword.startsWith("{")) {
-        JSON.parse(rawPassword); // reject malformed JSON before storing it
-        passwordString = rawPassword;
-      } else {
-        passwordString = typeof rawPassword === "string" ? rawPassword : JSON.stringify(rawPassword);
-      }
+      passwordString = serializePassword(rawPassword);
     } catch (e) {
       console.error("Failed to parse password:", e);
       return formatResponse(400, { message: "Invalid password format" });
@@ -78,67 +140,17 @@ export const handler = async (event) => {
       password_id: { S: passwordId },
     };
 
-    const groups = Array.isArray(sharedWith.groups) && sharedWith.groups.length > 0
-      ? sharedWith.groups
-      : ["NONE"];
-    const users = Array.isArray(sharedWith.users) && sharedWith.users.length > 0
-      ? sharedWith.users
-      : ["NONE"];
-    const putPromises = [];
+    const groups = orNone(sharedWith.groups);
+    const users = orNone(sharedWith.users);
 
-    groups.forEach((group) => {
-      const compositeKey = `${baseCompositeKey}#group:${group}`;
-      const dynamoItem = {
-        ...baseDynamoItem,
-        site: { S: compositeKey },
-        shared_with_groups: { S: group },
-        shared_with_users: { S: "NONE" },
-      };
-      putPromises.push(
-        dynamoDB.send(
-          new PutItemCommand({
-            TableName: `${TABLE_PREFIX}passwords`,
-            Item: dynamoItem,
-            ConditionExpression: "attribute_not_exists(user_id) AND attribute_not_exists(site)",
-          })
-        ).catch((conditionError) => {
-          if (conditionError.name === "ConditionalCheckFailedException") {
-            throw new Error(`An item with user_id ${userId} and site ${compositeKey} already exists for group ${group}`);
-          }
-          throw conditionError;
-        })
-      );
-    });
+    await Promise.all([
+      ...groups.map((group) => putShareItem(userId, baseDynamoItem, baseCompositeKey, "group", group)),
+      ...users.map((sharedUser) => putShareItem(userId, baseDynamoItem, baseCompositeKey, "user", sharedUser)),
+    ]);
 
-    users.forEach((sharedUser) => {
-      const compositeKey = `${baseCompositeKey}#user:${sharedUser}`;
-      const dynamoItem = {
-        ...baseDynamoItem,
-        site: { S: compositeKey },
-        shared_with_groups: { S: "NONE" },
-        shared_with_users: { S: sharedUser },
-      };
-      putPromises.push(
-        dynamoDB.send(
-          new PutItemCommand({
-            TableName: `${TABLE_PREFIX}passwords`,
-            Item: dynamoItem,
-            ConditionExpression: "attribute_not_exists(user_id) AND attribute_not_exists(site)",
-          })
-        ).catch((conditionError) => {
-          if (conditionError.name === "ConditionalCheckFailedException") {
-            throw new Error(`An item with user_id ${userId} and site ${compositeKey} already exists for user ${sharedUser}`);
-          }
-          throw conditionError;
-        })
-      );
-    });
-
-    await Promise.all(putPromises);
-
-    const firstKey = groups[0] !== "NONE"
-      ? `${baseCompositeKey}#group:${groups[0]}`
-      : `${baseCompositeKey}#user:${users[0]}`;
+    const firstKey = groups[0] === "NONE"
+      ? `${baseCompositeKey}#user:${users[0]}`
+      : `${baseCompositeKey}#group:${groups[0]}`;
     const dynamoResponse = await dynamoDB.send(
       new GetItemCommand({
         TableName: `${TABLE_PREFIX}passwords`,
@@ -150,34 +162,9 @@ export const handler = async (event) => {
       return formatResponse(404, { message: "Password not found after creation" });
     }
 
-    const item = dynamoResponse.Item;
-    return formatResponse(200, {
-      site: item.site.S,
-      username: item.username.S,
-      password: item.password.S,
-      encrypted: item.encrypted.BOOL,
-      sharedWith: {
-        users: users[0] === "NONE" ? [] : users,
-        groups: groups[0] === "NONE" ? [] : groups, 
-        roles: Object.fromEntries(
-          Object.entries(item.shared_with_roles.M || {}).map(([k, v]) => [k, v.S])
-        ),
-      },
-      subdirectory: item.subdirectory.S,
-      notes: item.notes.S,
-      tags: item.tags.SS[0] === "NONE" ? [] : item.tags.SS,
-      favorite: item.favorite.BOOL,
-      version: Number.parseInt(item.version.N, 10),
-      last_modified: item.last_modified.S,
-      password_id: item.password_id.S,
-    });
+    return formatResponse(200, toResponseBody(dynamoResponse.Item, users, groups));
   } catch (error) {
     console.error("Error:", error);
-    const statusCode = error.message.includes("Unauthorized")
-      ? 401
-      : error.message.includes("not found")
-        ? 404
-        : 500;
-    return formatResponse(statusCode, { message: error.message || "Internal Server Error" });
+    return formatResponse(statusFromError(error), { message: error.message || "Internal Server Error" });
   }
 };

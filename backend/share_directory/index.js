@@ -4,6 +4,159 @@ import { verifyToken, formatResponse, parseBody, getAuthToken } from "/opt/utils
 const dynamoDB = new DynamoDBClient({});
 const TABLE_PREFIX = process.env.TABLE_PREFIX || "RunaVault_";
 
+const rolesToDynamo = (roles) =>
+  Object.fromEntries(Object.entries(roles || {}).map(([k, v]) => [k, { S: v }]));
+const rolesToPlain = (rolesMap) =>
+  Object.fromEntries(Object.entries(rolesMap).map(([k, v]) => [k, v.S]));
+const withoutNone = (list) => (list[0] === "NONE" ? [] : list);
+
+const validateSharedWith = (sharedWith) => ({
+  users: Array.isArray(sharedWith.users) ? sharedWith.users : [],
+  groups: Array.isArray(sharedWith.groups) ? sharedWith.groups : [],
+  roles: typeof sharedWith.roles === 'object' ? sharedWith.roles : {}
+});
+
+// password_id attribute, else the second-to-last site segment, else the whole site.
+const resolvePasswordId = (item) => {
+  const siteValue = item.site?.S || "";
+  const parts = siteValue.split('#');
+  return item.password_id?.S || (parts.length >= 3 ? parts.at(-2) : "") || siteValue;
+};
+
+const groupByPasswordId = (items) =>
+  items.reduce((grouped, item) => {
+    const passwordId = resolvePasswordId(item);
+    (grouped[passwordId] ??= []).push(item);
+    return grouped;
+  }, {});
+
+const resolveBaseCompositeKey = (site, passwordId) => {
+  const siteParts = site.split('#');
+  return siteParts.length >= 3
+    ? siteParts.slice(0, -1).join('#')
+    : `${siteParts[0]}#${passwordId}`;
+};
+
+const collectShareTargets = (items, attribute) => {
+  const targets = new Set();
+  items.forEach(item => {
+    if (item[attribute]?.S && item[attribute].S !== "NONE") {
+      targets.add(item[attribute].S);
+    }
+  });
+  return targets;
+};
+
+// "NONE" is a placeholder row; drop it when real targets exist.
+const shareTargetsOrNone = (targets) => {
+  if (targets.length === 0) return ["NONE"];
+  return targets.length > 1 ? targets.filter(target => target !== "NONE") : targets;
+};
+
+const buildBaseItem = (userId, baseItem, passwordId, roles, lastModified) => ({
+  user_id: { S: userId },
+  username: { S: baseItem.username.S },
+  password: { S: baseItem.password.S },
+  encrypted: { BOOL: baseItem.encrypted?.BOOL ?? true },
+  shared_with_roles: {
+    M: { ...baseItem.shared_with_roles?.M, ...rolesToDynamo(roles) }
+  },
+  subdirectory: { S: baseItem.subdirectory?.S || "default" },
+  last_modified: { S: lastModified },
+  notes: { S: baseItem.notes?.S ?? "" },
+  tags: { SS: baseItem.tags?.SS || ["NONE"] },
+  favorite: { BOOL: baseItem.favorite?.BOOL ?? false },
+  version: { N: (Number.parseInt(baseItem.version?.N || "1", 10) + 1).toString() },
+  password_id: { S: passwordId },
+});
+
+const deleteItems = async (userId, items) => {
+  try {
+    await Promise.all(items.map(item =>
+      dynamoDB.send(
+        new DeleteItemCommand({
+          TableName: `${TABLE_PREFIX}passwords`,
+          Key: {
+            user_id: { S: userId },
+            site: { S: item.site.S },
+          },
+        })
+      )
+    ));
+  } catch (error) {
+    console.warn("Failed to delete existing items. This is normal if your IAM policy is not yet updated:", error.message);
+  }
+};
+
+// New share items must not overwrite an existing record; known items are replaced.
+const putShareItem = ({ baseDynamoItem, baseCompositeKey, existingItemIds }, kind, target) => {
+  const compositeKey = `${baseCompositeKey}#${kind}:${target}`;
+  const putCommand = new PutItemCommand({
+    TableName: `${TABLE_PREFIX}passwords`,
+    Item: {
+      ...baseDynamoItem,
+      site: { S: compositeKey },
+      shared_with_groups: { S: kind === "group" ? target : "NONE" },
+      shared_with_users: { S: kind === "user" ? target : "NONE" },
+    },
+    ...(existingItemIds.has(compositeKey) ? {} : {
+      ConditionExpression: "attribute_not_exists(user_id) AND attribute_not_exists(site)"
+    }),
+  });
+
+  return dynamoDB.send(putCommand).catch(err => {
+    if (err.name === "ConditionalCheckFailedException") {
+      console.log("Record already exists, skipping for site:", baseCompositeKey.split('#')[0]);
+      return;
+    }
+    console.error(`Error creating ${kind} item for site:`, baseCompositeKey.split('#')[0], err.message);
+    throw err;
+  });
+};
+
+const sharePassword = async ({ userId, passwordId, items, sharedWith, lastModified }) => {
+  const baseItem = items[0];
+  const context = {
+    baseCompositeKey: resolveBaseCompositeKey(baseItem.site.S, passwordId),
+    existingItemIds: new Set(items.map(item => item.site.S)),
+    baseDynamoItem: buildBaseItem(userId, baseItem, passwordId, sharedWith.roles, lastModified),
+  };
+
+  const groups = shareTargetsOrNone([...collectShareTargets(items, "shared_with_groups"), ...sharedWith.groups]);
+  const users = shareTargetsOrNone([...collectShareTargets(items, "shared_with_users"), ...sharedWith.users]);
+
+  await deleteItems(userId, items);
+  await Promise.all([
+    ...groups.map(group => putShareItem(context, "group", group)),
+    ...users.map(user => putShareItem(context, "user", user)),
+  ]);
+
+  const { baseDynamoItem } = context;
+  return {
+    site: baseItem.site.S.split('#')[0],
+    subdirectory: baseDynamoItem.subdirectory.S,
+    favorite: baseDynamoItem.favorite.BOOL,
+    username: baseDynamoItem.username.S,
+    password: baseDynamoItem.password.S,
+    encrypted: baseDynamoItem.encrypted.BOOL,
+    sharedWith: {
+      users: withoutNone(users),
+      groups: withoutNone(groups),
+      roles: rolesToPlain(baseDynamoItem.shared_with_roles.M)
+    },
+    notes: baseDynamoItem.notes.S,
+    tags: baseDynamoItem.tags.SS.filter(tag => tag !== "NONE"),
+    last_modified: lastModified,
+    version: Number.parseInt(baseDynamoItem.version.N, 10)
+  };
+};
+
+const statusFromError = (error) => {
+  if (error.message.includes("Unauthorized")) return 401;
+  if (error.message.includes("not found")) return 404;
+  return 500;
+};
+
 export const handler = async (event) => {
   try {
     const token = getAuthToken(event);
@@ -22,12 +175,7 @@ export const handler = async (event) => {
       return formatResponse(400, { message: "Invalid or missing 'sharedWith' parameter" });
     }
 
-    const validatedSharedWith = {
-      users: Array.isArray(sharedWith.users) ? sharedWith.users : [],
-      groups: Array.isArray(sharedWith.groups) ? sharedWith.groups : [],
-      roles: typeof sharedWith.roles === 'object' ? sharedWith.roles : {}
-    };
-
+    const validatedSharedWith = validateSharedWith(sharedWith);
     if (validatedSharedWith.users.length === 0 && validatedSharedWith.groups.length === 0) {
       return formatResponse(400, { message: "At least one user or group must be specified for sharing" });
     }
@@ -42,195 +190,20 @@ export const handler = async (event) => {
       }
     }));
 
-    const items = queryResponse.Items || [];
-    const directoryItems = items.filter(item => {
-      const itemSubdirectory = item.subdirectory?.S || "default";
-      return itemSubdirectory === effectiveSubdirectory;
-    });
+    const directoryItems = (queryResponse.Items || []).filter(item =>
+      (item.subdirectory?.S || "default") === effectiveSubdirectory
+    );
 
     if (directoryItems.length === 0) {
       return formatResponse(404, { message: "No secrets found in the specified directory" });
     }
 
-    const updatedSecrets = [];
     const lastModified = new Date().toISOString();
-
-    const groupedByPasswordId = directoryItems.reduce((grouped, item) => {
-      const siteValue = item.site?.S || "";
-      const parts = siteValue.split('#');
-
-      let passwordId = item.password_id?.S || '';
-
-      if (!passwordId) {
-        if (parts.length >= 3) {
-          passwordId = parts.at(-2);
-        }
-      }
-
-      if (!passwordId) {
-        passwordId = siteValue;
-      }
-
-      console.log('Processing passwordId:', passwordId, 'for site:', siteValue.split('#')[0]);
-
-      if (!grouped[passwordId]) {
-        grouped[passwordId] = [];
-      }
-      grouped[passwordId].push(item);
-      return grouped;
-    }, {});
-
-    for (const [passwordId, items] of Object.entries(groupedByPasswordId)) {
-      const baseItem = items[0];
-      const site = baseItem.site.S;
-
-      console.log('Processing site:', site.split('#')[0]);
-      const siteParts = site.split('#');
-
-      let baseCompositeKey;
-
-      if (siteParts.length >= 3) {
-        baseCompositeKey = siteParts.slice(0, -1).join('#');
-      } else {
-        baseCompositeKey = siteParts[0] + '#' + passwordId;
-      }
-
-      console.log('Using base composite key for site:', siteParts[0]);
-
-      let existingSharedUsers = new Set();
-      let existingSharedGroups = new Set();
-
-      items.forEach(item => {
-        if (item.shared_with_users?.S && item.shared_with_users.S !== "NONE") {
-          existingSharedUsers.add(item.shared_with_users.S);
-        }
-        if (item.shared_with_groups?.S && item.shared_with_groups.S !== "NONE") {
-          existingSharedGroups.add(item.shared_with_groups.S);
-        }
-      });
-
-      const updatedSharedGroups = [...existingSharedGroups, ...(validatedSharedWith.groups || [])];
-      const updatedSharedUsers = [...existingSharedUsers, ...(validatedSharedWith.users || [])];
-
-      console.log('Existing users count:', existingSharedUsers.size, 'Updated users count:', updatedSharedUsers.length);
-      console.log('Existing groups count:', existingSharedGroups.size, 'Updated groups count:', updatedSharedGroups.length);
-
-      const existingItemIds = new Set(items.map(item => item.site.S));
-
-      try {
-        const deletePromises = items.map(item => {
-          console.log('Deleting item for site:', item.site.S.split('#')[0]);
-          return dynamoDB.send(
-            new DeleteItemCommand({
-              TableName: `${TABLE_PREFIX}passwords`,
-              Key: {
-                user_id: { S: userId },
-                site: { S: item.site.S },
-              },
-            })
-          );
-        });
-        await Promise.all(deletePromises);
-      } catch (error) {
-        console.warn("Failed to delete existing items. This is normal if your IAM policy is not yet updated:", error.message);
-      }
-
-      const baseDynamoItem = {
-        user_id: { S: userId },
-        username: { S: baseItem.username.S },
-        password: { S: baseItem.password.S },
-        encrypted: { BOOL: baseItem.encrypted?.BOOL ?? true },
-        shared_with_roles: {
-          M: {
-            ...baseItem.shared_with_roles?.M,
-            ...(Object.fromEntries(Object.entries(validatedSharedWith.roles || {}).map(([k, v]) => [k, { S: v }])))
-          }
-        },
-        subdirectory: { S: baseItem.subdirectory?.S || "default" },
-        last_modified: { S: lastModified },
-        notes: { S: baseItem.notes?.S ?? "" },
-        tags: { SS: baseItem.tags?.SS || ["NONE"] },
-        favorite: { BOOL: baseItem.favorite?.BOOL ?? false },
-        version: { N: (Number.parseInt(baseItem.version?.N || "1", 10) + 1).toString() },
-        password_id: { S: passwordId },
-      };
-
-      const groups = updatedSharedGroups.length > 0 ? updatedSharedGroups : ["NONE"];
-      const users = updatedSharedUsers.length > 0 ? updatedSharedUsers : ["NONE"];
-      const putPromises = [];
-
-      // New share items must not overwrite an existing record; known items are replaced.
-      const putShareItem = (compositeKey, sharedWithGroup, sharedWithUser, kind) => {
-        const putCommand = new PutItemCommand({
-          TableName: `${TABLE_PREFIX}passwords`,
-          Item: {
-            ...baseDynamoItem,
-            site: { S: compositeKey },
-            shared_with_groups: { S: sharedWithGroup },
-            shared_with_users: { S: sharedWithUser },
-          },
-          ...(existingItemIds.has(compositeKey) ? {} : {
-            ConditionExpression: "attribute_not_exists(user_id) AND attribute_not_exists(site)"
-          }),
-        });
-
-        return dynamoDB.send(putCommand)
-          .then(() => {
-            console.log(`Successfully created/updated ${kind} item for site:`, baseCompositeKey.split('#')[0]);
-          }).catch(err => {
-            if (err.name === "ConditionalCheckFailedException") {
-              console.log("Record already exists, skipping for site:", baseCompositeKey.split('#')[0]);
-              return;
-            }
-            console.error(`Error creating ${kind} item for site:`, baseCompositeKey.split('#')[0], err.message);
-            throw err;
-          });
-      };
-
-      groups.forEach((group) => {
-        if (group === "NONE" && groups.length > 1) return;
-
-        const compositeKey = `${baseCompositeKey}#group:${group}`;
-        console.log('Creating group item for site:', baseCompositeKey.split('#')[0], 'group:', group);
-
-        putPromises.push(putShareItem(compositeKey, group, "NONE", "group"));
-      });
-
-      users.forEach((user) => {
-        if (user === "NONE" && users.length > 1) return;
-
-        const compositeKey = `${baseCompositeKey}#user:${user}`;
-        console.log('Creating user item for site:', baseCompositeKey.split('#')[0], 'user:', user);
-
-        putPromises.push(putShareItem(compositeKey, "NONE", user, "user"));
-      });
-
-      try {
-        await Promise.all(putPromises);
-        console.log('All items created successfully for a password.');
-      } catch (error) {
-        console.error('Error creating items for a password. Error message:', error.message);
-        throw error;
-      }
-
-      updatedSecrets.push({
-        site: baseItem.site.S.split('#')[0],
-        subdirectory: baseDynamoItem.subdirectory.S,
-        favorite: baseDynamoItem.favorite.BOOL,
-        username: baseDynamoItem.username.S,
-        password: baseDynamoItem.password.S,
-        encrypted: baseDynamoItem.encrypted.BOOL,
-        sharedWith: {
-          users: users[0] === "NONE" ? [] : users,
-          groups: groups[0] === "NONE" ? [] : groups,
-          roles: Object.fromEntries(Object.entries(baseDynamoItem.shared_with_roles.M).map(([k, v]) => [k, v.S]))
-        },
-        notes: baseDynamoItem.notes.S,
-        tags: baseDynamoItem.tags.SS.filter(tag => tag !== "NONE"),
-        last_modified: lastModified,
-        version: Number.parseInt(baseDynamoItem.version.N, 10)
-      });
-    }
+    const updatedSecrets = await Promise.all(
+      Object.entries(groupByPasswordId(directoryItems)).map(([passwordId, items]) =>
+        sharePassword({ userId, passwordId, items, sharedWith: validatedSharedWith, lastModified })
+      )
+    );
 
     console.log('Directory sharing completed successfully. Total secrets processed:', updatedSecrets.length);
 
@@ -241,9 +214,7 @@ export const handler = async (event) => {
 
   } catch (error) {
     console.error("Error in share_directory:", error.message);
-    const statusCode = error.message.includes("Unauthorized") ? 401 :
-      error.message.includes("not found") ? 404 : 500;
-    return formatResponse(statusCode, {
+    return formatResponse(statusFromError(error), {
       message: error.message || "Internal Server Error"
     });
   }

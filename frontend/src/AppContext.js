@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useMemo } from 'react';
 
 const AppContext = createContext();
 
@@ -71,17 +71,19 @@ export const AppProvider = ({ children }) => {
     setLastFetchTime({ users: 0, secrets: 0 });
   }, []);
 
+  const contextValue = useMemo(() => ({
+    users,
+    secrets,
+    isLoading,
+    error,
+    fetchUsers,
+    fetchSecrets,
+    updateSecrets,
+    resetState
+  }), [users, secrets, isLoading, error, fetchUsers, fetchSecrets, updateSecrets, resetState]);
+
   return (
-    <AppContext.Provider value={{
-      users,
-      secrets,
-      isLoading,
-      error,
-      fetchUsers,
-      fetchSecrets,
-      updateSecrets,
-      resetState
-    }}>
+    <AppContext.Provider value={contextValue}>
       {children}
     </AppContext.Provider>
   );
