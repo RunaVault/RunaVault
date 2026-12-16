@@ -12,7 +12,9 @@ module "remove_user_from_groups_function" {
       {
         Effect = "Allow"
         Action = [
-          "cognito-idp:AdminRemoveUserFromGroup"
+          "cognito-idp:AdminRemoveUserFromGroup",
+          "cognito-idp:AdminGetUser",
+          "cognito-idp:AdminListGroupsForUser"
         ]
         Resource = [
           "arn:aws:cognito-idp:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:userpool/${aws_cognito_user_pool.main.id}"

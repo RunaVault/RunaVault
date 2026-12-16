@@ -95,3 +95,15 @@ variable "certificate_arn" {
   type        = string
   default     = ""
 }
+
+variable "throttling_burst_limit" {
+  description = "Burst limit of requests for every route of the stage"
+  type        = number
+  default     = 100
+}
+
+variable "throttling_rate_limit" {
+  description = "Steady-state limit of requests per second for every route of the stage"
+  type        = number
+  default     = 50
+}

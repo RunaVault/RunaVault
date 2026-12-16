@@ -23,6 +23,21 @@ All notable changes to this project will be documented in this file.
 - **No tokens in browser logs** — the login flow no longer logs Cognito responses (which contain ID, access and refresh tokens), and the share-directory response is no longer logged
 - **Password generator** uses `crypto.getRandomValues` with rejection sampling instead of `Math.random`
 - **Tests** for `cognito:groups` claim parsing in `get_secret` and for conditional writes of new share items in `share_directory`
+- **Security audit fixes** (findings of a full audit with the Cloudflare security-audit skill):
+  - **Sharing into groups** — `create_secret`, `edit_secret` and `share_directory` accept only groups that the caller belongs to (or, for the owner's edit, groups the secret is already shared with). Requests that name another group return `403`
+  - **Editor role** — an editor role counts only while the secret is still shared with that group, and roles of unshared groups are removed when a secret is saved. The edit form no longer keeps the role of a group that was removed
+  - **Editors** can change a secret's content but no longer its sharing, roles or favorite flag; the backend keeps the stored values
+  - **`edit_secret`** edits exactly the secret named by `site` (`site[#subdirectory]#password_id`), not every secret whose key starts with it, and writes the change in one DynamoDB transaction, so a failed edit can no longer delete the secret. Each write is conditioned on the version that was read: a concurrent change returns `409`, a throttled transaction `429`
+  - **Current membership** — `get_secret`, `list_secrets`, `edit_secret`, `create_secret` and `share_directory` read the caller's groups and account state from Cognito (`AdminGetUser`, `AdminListGroupsForUser`) instead of the token claim, so removed or disabled users lose access at once. Disabled accounts get `403`
+  - **`get_secret`** accepts `user_id` (owner) and `password_id` to name a group-shared secret, and returns `409` when more than one shared secret matches the site name instead of returning the first
+  - **Limits** — at most 50 share targets per request (unique, non-empty strings; `NONE` is reserved), 50 tags, and bounded sizes for site, username and password payload. `share_directory` refuses a share that takes any secret of the directory past 50 targets, before writing anything, and writes one secret at a time. `create_secret` rejects `#` in `site` and `subdirectory`, which would be read as a key separator
+  - **`delete_group`** deletes the group in Cognito, then removes its shares and its role from the other items of each secret, so a new group with the same name inherits nothing. Deleting the group again finishes a cleanup that failed. `create_group` removes shares left by a deleted group of the same name before creating it, returns `409` for a group that exists, and refuses the reserved name `NONE`. `share_directory` no longer gives a newly added group a role stored for an earlier group of that name
+  - **Admin only** — `list_groups` and `list_user_groups` require the Admin group. Every admin endpoint checks Admin membership in Cognito (`requireAdmin`), not only in the token
+  - **Cognito throttling** — membership lookups retry up to 5 times and then return `429`, not `500`
+  - **Lambda layer** lists `@aws-sdk/client-cognito-identity-provider` and `@aws-sdk/client-dynamodb`, which its code imports
+  - **Password change** signs out every session (`GlobalSignOut`), so a stolen refresh token stops working
+  - **Cognito** — the app client allows only the authorization code flow (implicit flow removed), sets `prevent_user_existence_errors = "ENABLED"`, and the identity pool checks tokens on the server (`server_side_token_check = true`)
+  - **API throttling** — the API Gateway stage limits every route (`throttling_burst_limit` 100, `throttling_rate_limit` 50 per second; variables of the `api_gateway` module)
 
 ## [1.1.0] - 2026-07-05
 ### Added

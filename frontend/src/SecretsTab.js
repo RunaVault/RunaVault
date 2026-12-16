@@ -1487,10 +1487,12 @@ function SecretsTab({ accessToken, idToken, group, mode, secretsData, onUpdateSe
                   classNamePrefix="select"
                   value={editShareWithGroups}
                   onChange={(selected) => {
-                    setEditShareWithGroups(selected || []);
-                    const newRoles = { ...editGroupRoles };
-                    selected.forEach(group => {
-                      if (!newRoles[group.value]) newRoles[group.value] = "viewer";
+                    const selectedGroups = selected || [];
+                    setEditShareWithGroups(selectedGroups);
+                    // Keep roles only for the selected groups: a removed group must lose its role.
+                    const newRoles = {};
+                    selectedGroups.forEach(group => {
+                      newRoles[group.value] = editGroupRoles[group.value] || "viewer";
                     });
                     setEditGroupRoles(newRoles);
                   }}

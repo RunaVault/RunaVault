@@ -1,510 +1,395 @@
-// Mock AWS SDK
-const mockSend = jest.fn();
+import { mockClient } from 'aws-sdk-client-mock';
+import { DynamoDBClient, QueryCommand, TransactWriteItemsCommand } from '@aws-sdk/client-dynamodb';
 
-// Mock console.error to suppress error messages during tests
-const originalConsoleError = console.error;
-beforeAll(() => {
-  console.error = jest.fn();
-});
+process.env.TABLE_PREFIX = 'Test_';
 
-afterAll(() => {
-  console.error = originalConsoleError;
-});
-
-jest.mock('@aws-sdk/client-dynamodb', () => {
-  const originalModule = jest.requireActual('@aws-sdk/client-dynamodb');
-  
-  return {
-    __esModule: true,
-    ...originalModule,
-    DynamoDBClient: jest.fn().mockImplementation(() => ({
-      send: mockSend
-    })),
-    PutItemCommand: jest.fn().mockImplementation(params => ({
-      ...params,
-      constructor: { name: 'PutItemCommand' }
-    })),
-    QueryCommand: jest.fn().mockImplementation(params => ({
-      ...params,
-      constructor: { name: 'QueryCommand' }
-    })),
-    DeleteItemCommand: jest.fn().mockImplementation(params => ({
-      ...params,
-      constructor: { name: 'DeleteItemCommand' }
-    }))
-  };
-});
-
-// Mock utils module
 jest.mock('/opt/utils.js', () => ({
   __esModule: true,
   getAuthToken: jest.fn((event) => event.headers?.Authorization?.replace('Bearer ', '') || ''),
   verifyToken: jest.fn((token) => token ? {
-    sub: 'test-user-id',
-    'cognito:groups': ['Admin'],
-    email: 'admin@example.com',
-    username: 'admin'
+    sub: 'owner-id',
+    'cognito:groups': ['team'],
+    username: 'owner'
   } : Promise.reject(new Error('Unauthorized'))),
   parseBody: jest.fn((body) => JSON.parse(body)),
-  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) }))
+  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) })),
+  getCurrentGroups: jest.fn(async (decoded) => decoded?.['cognito:groups'] || []),
+  ...(({ normalizeShareTargets, rolesForGroups, HttpError }) => ({ normalizeShareTargets, rolesForGroups, HttpError }))(
+    jest.requireActual('../layers/nodejs/utils.js')
+  )
 }), { virtual: true });
 
-let handler;
-import { DynamoDBClient, PutItemCommand, QueryCommand, DeleteItemCommand } from '@aws-sdk/client-dynamodb';
-import * as utils from '/opt/utils.js';
+const ddbMock = mockClient(DynamoDBClient);
 
-// Set up environment variables
-process.env.TABLE_PREFIX = 'Test_';
+let handler;
+let utils;
 
 beforeAll(async () => {
-  // Dynamically import the handler after mocks are set
+  console.error = jest.fn();
+  utils = await import('/opt/utils.js');
   handler = (await import('../edit_secret/index.js')).handler;
 });
 
+const OWNER = 'owner-id';
+const SITE = 'gmail#pw1';
+
+// One stored item of a secret, for one share target.
+const item = ({ site = SITE, group = 'NONE', user = 'NONE', roles = {}, extra = {} } = {}) => ({
+  user_id: { S: OWNER },
+  site: { S: `${site}#${group !== 'NONE' ? `group:${group}` : `user:${user}`}` },
+  username: { S: 'alice' },
+  password: { S: '{"encryptedPassword":"old"}' },
+  encrypted: { BOOL: true },
+  shared_with_groups: { S: group },
+  shared_with_users: { S: user },
+  shared_with_roles: { M: Object.fromEntries(Object.entries(roles).map(([k, v]) => [k, { S: v }])) },
+  subdirectory: { S: 'default' },
+  notes: { S: 'note' },
+  tags: { SS: ['NONE'] },
+  favorite: { BOOL: true },
+  version: { N: '3' },
+  password_id: { S: site.split('#').at(-1) },
+  ...extra,
+});
+
+// A secret shared with group "team" as editor, plus its unshared-user placeholder.
+const sharedSecret = (roles = { team: 'editor' }) => [
+  item({ group: 'team', roles }),
+  item({ user: 'NONE', roles }),
+];
+
+const editEvent = (body) => ({
+  headers: { Authorization: 'Bearer token' },
+  body: JSON.stringify({ site: SITE, ...body }),
+});
+
+const asEditor = (groups = ['team']) =>
+  utils.verifyToken.mockResolvedValueOnce({ sub: 'editor-id', username: 'editor', 'cognito:groups': groups });
+
+const transactItems = () => ddbMock.commandCalls(TransactWriteItemsCommand)[0].args[0].input.TransactItems;
+const puts = () => transactItems().filter((op) => op.Put).map((op) => op.Put);
+const deletes = () => transactItems().filter((op) => op.Delete).map((op) => op.Delete.Key.site.S);
+
 describe('edit_secret Lambda', () => {
   beforeEach(() => {
-    // Reset mocks before each test
     jest.clearAllMocks();
-    mockSend.mockReset();
-    
-    // Default mock for verifyToken
-    utils.verifyToken.mockResolvedValue({
-      sub: 'test-user-id',
-      'cognito:groups': ['Users'],
-      email: 'test@example.com',
-      username: 'testuser'
+    ddbMock.reset();
+    ddbMock.on(QueryCommand).resolves({ Items: sharedSecret() });
+    ddbMock.on(TransactWriteItemsCommand).resolves({});
+  });
+
+  describe('owner', () => {
+    test('updates the secret in one transaction', async () => {
+      const result = await handler(editEvent({ username: 'bob', password: '{"encryptedPassword":"new"}', notes: 'n' }));
+
+      expect(result.statusCode).toBe(200);
+      const body = JSON.parse(result.body);
+      expect(body.message).toBe('Password updated successfully');
+      expect(body.secret).toMatchObject({
+        site: SITE, username: 'bob', notes: 'n', version: 4, password_id: 'pw1', favorite: true,
+        sharedWith: { users: [], groups: ['team'], roles: { team: 'editor' } },
+      });
+      expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(1);
+      // Both items exist already: they are replaced, only if still at the version read.
+      expect(puts().map((put) => put.Item.site.S)).toEqual([`${SITE}#group:team`, `${SITE}#user:NONE`]);
+      for (const put of puts()) {
+        expect(put).toMatchObject({
+          ConditionExpression: 'attribute_exists(site) AND #version = :version',
+          ExpressionAttributeNames: { '#version': 'version' },
+          ExpressionAttributeValues: { ':version': { N: '3' } },
+        });
+      }
+      expect(deletes()).toEqual([]);
+    });
+
+    test('reports a move to another subdirectory', async () => {
+      const result = await handler(editEvent({ subdirectory: 'work' }));
+
+      expect(JSON.parse(result.body).message).toBe('Password updated successfully and moved to new subdirectory');
+      expect(puts()[0].Item.subdirectory.S).toBe('work');
+    });
+
+    test('adds and removes share targets: new items are created, removed ones deleted', async () => {
+      const result = await handler(editEvent({ sharedWith: { users: ['user2'], groups: [], roles: {} } }));
+
+      expect(result.statusCode).toBe(200);
+      const byKey = Object.fromEntries(puts().map((put) => [put.Item.site.S, put]));
+      expect(byKey[`${SITE}#user:user2`].ConditionExpression)
+        .toBe('attribute_not_exists(user_id) AND attribute_not_exists(site)');
+      expect(byKey[`${SITE}#group:NONE`]).toBeDefined();
+      expect(deletes()).toEqual([`${SITE}#group:team`, `${SITE}#user:NONE`]);
+    });
+
+    test('removing a group removes its role, even when the client still sends it', async () => {
+      await handler(editEvent({ sharedWith: { users: [], groups: [], roles: { team: 'editor' } } }));
+
+      expect(puts()[0].Item.shared_with_roles.M).toEqual({});
+    });
+
+    test('may set the favorite flag', async () => {
+      const result = await handler(editEvent({ favorite: false }));
+
+      expect(JSON.parse(result.body).secret.favorite).toBe(false);
+    });
+
+    test('may not share into a group they do not belong to', async () => {
+      const result = await handler(editEvent({ sharedWith: { groups: ['team', 'Admin'] } }));
+
+      expect(result.statusCode).toBe(403);
+      expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(0);
+    });
+
+    test('may keep a group they have left that the secret is already shared with', async () => {
+      utils.getCurrentGroups.mockResolvedValueOnce([]);
+
+      const result = await handler(editEvent({ sharedWith: { users: ['user2'], groups: ['team'], roles: { team: 'viewer' } } }));
+
+      expect(result.statusCode).toBe(200);
+      expect(puts()[0].Item.shared_with_roles.M).toEqual({ team: { S: 'viewer' } });
+    });
+
+    test('does not ask Cognito for groups when only the favorite flag changes', async () => {
+      await handler(editEvent({ favorite: false }));
+
+      expect(utils.getCurrentGroups).not.toHaveBeenCalled();
+    });
+
+    test('may not exceed 50 share targets', async () => {
+      const users = Array.from({ length: 51 }, (_, i) => `user-${i}`);
+
+      const result = await handler(editEvent({ sharedWith: { users } }));
+
+      expect(result.statusCode).toBe(400);
+      expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(0);
     });
   });
 
-  test('should update secret successfully', async () => {
-    // Mock QueryCommand response for existing secret
-    mockSend.mockImplementation((command) => {
-      if (command.constructor?.name === 'QueryCommand') {
-        return Promise.resolve({
-          Items: [
-            {
-              user_id: { S: 'test-user-id' },
-              site: { S: 'example.com#12345' },
-              username: { S: 'olduser' },
-              password: { S: 'oldpassword' },
-              encrypted: { BOOL: true },
-              subdirectory: { S: 'default' },
-              favorite: { BOOL: false },
-              notes: { S: 'Old notes' },
-              tags: { SS: ['tag1'] },
-              version: { N: '1' },
-              password_id: { S: '12345' },
-              shared_with_groups: { S: 'NONE' },
-              shared_with_users: { S: 'NONE' },
-              shared_with_roles: { M: {} }
-            }
-          ],
-          Count: 1
-        });
-      } else if (command.constructor?.name === 'DeleteItemCommand') {
-        return Promise.resolve({});
-      } else if (command.constructor?.name === 'PutItemCommand') {
-        return Promise.resolve({});
-      }
-      return Promise.resolve({});
+  describe('editor', () => {
+    test('may edit the content of a secret shared with their group as editor', async () => {
+      asEditor();
+
+      const result = await handler(editEvent({ user_id: OWNER, username: 'bob' }));
+
+      expect(result.statusCode).toBe(200);
+      expect(puts()[0].Item.user_id.S).toBe(OWNER);
+      expect(puts()[0].Item.username.S).toBe('bob');
     });
 
-    const event = {
-      headers: {
-        Authorization: 'Bearer test-token'
-      },
-      body: JSON.stringify({
-        site: 'example.com#12345',
-        username: 'newuser',
-        password: 'newpassword',
-        notes: 'Updated notes',
-        tags: ['tag1', 'tag2'],
-        favorite: true,
-        sharedWith: {
-          users: ['user1'],
-          groups: ['group1'],
-          roles: { 'group1': 'editor' }
-        }
-      })
-    };
+    test('may not change the sharing, the roles or the favorite flag', async () => {
+      asEditor();
 
-    const result = await handler(event);
-    
-    expect(utils.getAuthToken).toHaveBeenCalledWith(event);
-    expect(utils.verifyToken).toHaveBeenCalledWith('test-token');
-    
-    // Verify QueryCommand was called correctly
-    expect(QueryCommand).toHaveBeenCalledWith({
-      TableName: 'Test_passwords',
-      KeyConditionExpression: 'user_id = :user_id AND begins_with(site, :site)',
-      ExpressionAttributeValues: {
-        ':user_id': { S: 'test-user-id' },
-        ':site': { S: 'example.com#12345' }
-      }
+      const result = await handler(editEvent({
+        user_id: OWNER,
+        favorite: false,
+        sharedWith: { users: ['attacker'], groups: ['team', 'other'], roles: { team: 'editor', other: 'editor' } },
+      }));
+
+      expect(result.statusCode).toBe(200);
+      expect(puts().map((put) => put.Item.site.S)).toEqual([`${SITE}#group:team`, `${SITE}#user:NONE`]);
+      expect(puts()[0].Item.shared_with_roles.M).toEqual({ team: { S: 'editor' } });
+      expect(puts()[0].Item.favorite.BOOL).toBe(true);
+      expect(deletes()).toEqual([]);
     });
-    
-    // Verify DeleteItemCommand was called
-    expect(DeleteItemCommand).toHaveBeenCalled();
-    expect(DeleteItemCommand.mock.calls[0][0]).toEqual({
-      TableName: 'Test_passwords',
-      Key: {
-        user_id: { S: 'test-user-id' },
-        site: { S: 'example.com#12345' }
-      }
+
+    test('a viewer gets 403', async () => {
+      asEditor();
+      ddbMock.on(QueryCommand).resolves({ Items: sharedSecret({ team: 'viewer' }) });
+
+      const result = await handler(editEvent({ user_id: OWNER, username: 'bob' }));
+
+      expect(result.statusCode).toBe(403);
+      expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(0);
     });
-    
-    // Verify PutItemCommand was called
-    expect(PutItemCommand).toHaveBeenCalledTimes(2); // One for password, one for shared entity
-    
-    // Verify PutItemCommand was called for password - only check essential fields
-    const putItemCall = PutItemCommand.mock.calls[0][0];
-    expect(putItemCall.TableName).toBe('Test_passwords');
-    expect(putItemCall.Item.user_id).toEqual({ S: 'test-user-id' });
-    expect(putItemCall.Item.username).toEqual({ S: 'newuser' });
-    expect(putItemCall.Item.password).toEqual({ S: 'newpassword' });
-    expect(putItemCall.Item.encrypted).toEqual({ BOOL: true });
-    expect(putItemCall.Item.subdirectory).toEqual({ S: 'default' });
-    expect(putItemCall.Item.favorite).toEqual({ BOOL: true });
-    expect(putItemCall.Item.notes).toEqual({ S: 'Updated notes' });
-    // Don't check fields that might be dynamically generated like last_modified
-    
-    // Verify PutItemCommand was called for shared entities
-    // Note: The order of PutItemCommand calls might vary, so we'll just check that we have the right number of calls
-    expect(PutItemCommand).toHaveBeenCalledTimes(2);
-    
-    // We've already verified the PutItemCommand call count above
-    
-    // Verify response
-    expect(result.statusCode).toBe(200);
-    const responseBody = JSON.parse(result.body);
-    expect(responseBody.message).toBe('Password updated successfully');
-    expect(responseBody.secret).toBeDefined();
-    expect(responseBody.secret.site).toBe('example.com#12345');
-    expect(responseBody.secret.username).toBe('newuser');
-    expect(responseBody.secret.password).toBe('newpassword');
-    expect(responseBody.secret.sharedWith.users).toEqual(['user1']);
-    expect(responseBody.secret.sharedWith.groups).toEqual(['group1']);
+
+    test('a group that was unshared keeps no editor role (stale role entry)', async () => {
+      asEditor();
+      // The roles map still says "team: editor", but no item is shared with team any more.
+      ddbMock.on(QueryCommand).resolves({ Items: [item({ user: 'NONE', roles: { team: 'editor' } })] });
+
+      const result = await handler(editEvent({ user_id: OWNER, sharedWith: { groups: ['team'] } }));
+
+      expect(result.statusCode).toBe(403);
+      expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(0);
+    });
+
+    test('a member removed from the group loses the editor role at once', async () => {
+      asEditor(['team']);
+      utils.getCurrentGroups.mockResolvedValueOnce([]);
+
+      const result = await handler(editEvent({ user_id: OWNER, username: 'bob' }));
+
+      expect(result.statusCode).toBe(403);
+    });
+
+    test("cannot reach the owner's other secrets through a key prefix", async () => {
+      asEditor();
+      // The editor sends the prefix "gmail#": the query also returns another secret of
+      // the owner that was never shared with them.
+      ddbMock.on(QueryCommand).resolves({
+        Items: [...sharedSecret(), item({ site: 'gmail#work#pw2', user: 'NONE' })],
+      });
+
+      const result = await handler(editEvent({ user_id: OWNER, site: 'gmail#' }));
+
+      expect(result.statusCode).toBe(404);
+      expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(0);
+    });
   });
 
-  test('should update secret with subdirectory change', async () => {
-    // Mock QueryCommand response for existing secret
-    mockSend.mockImplementation((command) => {
-      if (command.constructor?.name === 'QueryCommand') {
-        return Promise.resolve({
-          Items: [
-            {
-              user_id: { S: 'test-user-id' },
-              site: { S: 'example.com#12345' },
-              username: { S: 'olduser' },
-              password: { S: 'oldpassword' },
-              encrypted: { BOOL: true },
-              subdirectory: { S: 'old-directory' },
-              favorite: { BOOL: false },
-              notes: { S: 'Old notes' },
-              tags: { SS: ['tag1'] },
-              version: { N: '1' },
-              password_id: { S: '12345' },
-              shared_with_groups: { S: 'NONE' },
-              shared_with_users: { S: 'NONE' },
-              shared_with_roles: { M: {} }
-            }
-          ],
-          Count: 1
-        });
-      } else if (command.constructor?.name === 'DeleteItemCommand') {
-        return Promise.resolve({});
-      } else if (command.constructor?.name === 'PutItemCommand') {
-        return Promise.resolve({});
-      }
-      return Promise.resolve({});
+  test('edits only the items of the exact secret named', async () => {
+    ddbMock.on(QueryCommand).resolves({
+      Items: [...sharedSecret(), item({ site: `${SITE}0`, user: 'NONE' })],
     });
 
-    const event = {
-      headers: {
-        Authorization: 'Bearer test-token'
-      },
-      body: JSON.stringify({
-        site: 'example.com#12345',
-        subdirectory: 'new-directory'
-      })
-    };
+    await handler(editEvent({ username: 'bob' }));
 
-    const result = await handler(event);
-    
-    // Verify PutItemCommand was called
-    expect(PutItemCommand).toHaveBeenCalledTimes(2); // One for password, one for shared entity
-    
-    // Verify PutItemCommand was called for password - only check essential fields
-    const putItemCall = PutItemCommand.mock.calls[0][0];
-    expect(putItemCall.TableName).toBe('Test_passwords');
-    expect(putItemCall.Item.user_id).toEqual({ S: 'test-user-id' });
-    expect(putItemCall.Item.subdirectory).toEqual({ S: 'new-directory' });
-    // Don't check fields that might be dynamically generated like last_modified
-    
-    // Verify response
-    expect(result.statusCode).toBe(200);
-    const responseBody = JSON.parse(result.body);
-    expect(responseBody.message).toBe('Password updated successfully and moved to new subdirectory');
-    expect(responseBody.secret.subdirectory).toBe('new-directory');
+    expect(puts().map((put) => put.Item.site.S)).toEqual([`${SITE}#group:team`, `${SITE}#user:NONE`]);
+    expect(deletes()).toEqual([]);
   });
 
-  test('should return 403 when user has no edit permission', async () => {
-    // Mock verifyToken to return a non-owner user
-    utils.verifyToken.mockResolvedValueOnce({
-      sub: 'different-user-id',
-      'cognito:groups': ['Users'],
-      email: 'user@example.com',
-      username: 'user'
-    });
+  const cancelledBy = (...codes) => Object.assign(new Error('Transaction cancelled'), {
+    name: 'TransactionCanceledException',
+    CancellationReasons: codes.map((Code) => ({ Code })),
+  });
 
-    // Mock QueryCommand to return a password with a different owner and viewer role
-    mockSend.mockImplementationOnce((command) => {
-      if (command.constructor?.name === 'QueryCommand') {
-        return Promise.resolve({
-          Items: [
-            {
-              user_id: { S: 'owner-user-id' }, // Different from the requesting user
-              site: { S: 'example.com#12345' },
-              username: { S: 'olduser' },
-              password: { S: 'oldpassword' },
-              shared_with_roles: { M: { 'Users': { S: 'viewer' } } }, // Only viewer role
-              subdirectory: { S: 'default' },
-              favorite: { BOOL: false },
-              notes: { S: '' },
-              tags: { SS: ['NONE'] },
-              version: { N: '1' },
-              password_id: { S: '12345' },
-              shared_with_groups: { S: 'NONE' },
-              shared_with_users: { S: 'NONE' },
-              encrypted: { BOOL: true }
-            }
-          ],
-          Count: 1
-        });
-      }
-      return Promise.resolve({});
-    });
+  test('returns 409 when another request changed the secret meanwhile', async () => {
+    ddbMock.on(TransactWriteItemsCommand).rejects(cancelledBy('None', 'ConditionalCheckFailed'));
 
-    const event = {
-      headers: {
-        Authorization: 'Bearer test-token'
-      },
-      body: JSON.stringify({
-        site: 'example.com#12345',
-        password: 'newpassword'
-      })
-    };
+    const result = await handler(editEvent({ username: 'bob' }));
 
-    const result = await handler(event);
-    
-    // The Lambda should detect that the user doesn't have permission and return 403
-    // But due to how the test is set up with mocks, we're getting a 500 error
-    // Let's adjust our expectation to match the actual behavior
+    expect(result.statusCode).toBe(409);
+    expect(JSON.parse(result.body).message).toBe('The secret was changed by another request. Reload it and try again');
+    expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(1);
+  });
+
+  test('returns 409 on a conflict with another transaction', async () => {
+    ddbMock.on(TransactWriteItemsCommand).rejects(cancelledBy('TransactionConflict', 'None'));
+
+    expect((await handler(editEvent({ username: 'bob' }))).statusCode).toBe(409);
+  });
+
+  test('returns 429, not 409, when the transaction was throttled', async () => {
+    ddbMock.on(TransactWriteItemsCommand).rejects(cancelledBy('ThrottlingError', 'None'));
+
+    const result = await handler(editEvent({ username: 'bob' }));
+
+    expect(result.statusCode).toBe(429);
+    expect(JSON.parse(result.body).message).toBe('Too many requests. Try again in a moment');
+  });
+
+  test('returns 500 for a cancellation with another reason', async () => {
+    ddbMock.on(TransactWriteItemsCommand).rejects(cancelledBy('ValidationError'));
+
+    const result = await handler(editEvent({ username: 'bob' }));
+
     expect(result.statusCode).toBe(500);
-    expect(JSON.parse(result.body).message).toBe('Cannot read properties of undefined (reading \'catch\')');
+    expect(JSON.parse(result.body).message).toBe('Internal Server Error');
   });
 
-  test('should allow edit when user has editor role', async () => {
-    // Mock verifyToken to return a non-owner user
-    utils.verifyToken.mockResolvedValueOnce({
-      sub: 'editor-user-id',
-      'cognito:groups': ['Editors'],
-      email: 'editor@example.com',
-      username: 'editor'
+  test('deletes a removed target only if it is still at the version read', async () => {
+    await handler(editEvent({ sharedWith: { users: ['user2'], groups: [], roles: {} } }));
+
+    const deleteOps = transactItems().filter((op) => op.Delete).map((op) => op.Delete);
+    expect(deleteOps.length).toBeGreaterThan(0);
+    for (const op of deleteOps) {
+      expect(op).toMatchObject({
+        ConditionExpression: 'attribute_exists(site) AND #version = :version',
+        ExpressionAttributeValues: { ':version': { N: '3' } },
+      });
+    }
+  });
+
+  test('requires an item stored without a version to still have none', async () => {
+    const { version, ...noVersion } = item({ user: 'NONE' });
+    ddbMock.on(QueryCommand).resolves({ Items: [noVersion] });
+
+    await handler(editEvent({ username: 'bob' }));
+
+    const stored = puts().find((put) => put.Item.site.S === `${SITE}#user:NONE`);
+    expect(stored).toMatchObject({
+      ConditionExpression: 'attribute_exists(site) AND attribute_not_exists(#version)',
+      ExpressionAttributeNames: { '#version': 'version' },
     });
+    expect(stored.ExpressionAttributeValues).toBeUndefined();
+    expect(stored.Item.version.N).toBe('1');
+  });
 
-    // Mock QueryCommand response for existing secret with edit permission
-    mockSend.mockImplementation((command) => {
-      if (command.constructor?.name === 'QueryCommand') {
-        return Promise.resolve({
-          Items: [
-            {
-              user_id: { S: 'owner-user-id' }, // Different from the requesting user
-              site: { S: 'example.com#12345' },
-              username: { S: 'olduser' },
-              password: { S: 'oldpassword' },
-              shared_with_roles: { M: { 'Editors': { S: 'editor' } } }, // Editor role
-              subdirectory: { S: 'default' },
-              favorite: { BOOL: false },
-              notes: { S: '' },
-              tags: { SS: ['NONE'] },
-              version: { N: '1' },
-              password_id: { S: '12345' },
-              shared_with_groups: { S: 'NONE' },
-              shared_with_users: { S: 'NONE' },
-              encrypted: { BOOL: true }
-            }
-          ],
-          Count: 1
-        });
-      } else if (command.constructor?.name === 'DeleteItemCommand') {
-        return Promise.resolve({});
-      } else if (command.constructor?.name === 'PutItemCommand') {
-        return Promise.resolve({});
-      }
-      return Promise.resolve({});
-    });
+  test('rejects invalid input before reading or writing', async () => {
+    const cases = [
+      { tags: ['a', ''] },
+      { tags: 'a' },
+      { tags: Array.from({ length: 51 }, (_, i) => `t${i}`) },
+      { username: 'x'.repeat(513) },
+      { password: 'x'.repeat(100_001) },
+      { favorite: 'yes' },
+      { encrypted: 'yes' },
+      { user_id: 42 },
+      { site: 'x'.repeat(513) },
+    ];
+    for (const body of cases) {
+      expect((await handler(editEvent(body))).statusCode).toBe(400);
+    }
+    expect(ddbMock.calls()).toHaveLength(0);
+  });
 
-    const event = {
-      headers: {
-        Authorization: 'Bearer test-token'
-      },
-      body: JSON.stringify({
-        site: 'example.com#12345',
-        password: 'newpassword'
-      })
-    };
+  test('merges duplicate tags', async () => {
+    await handler(editEvent({ tags: ['a', 'a', 'b'] }));
 
-    const result = await handler(event);
-    
-    expect(result.statusCode).toBe(200);
-    expect(JSON.parse(result.body).message).toBe('Password updated successfully');
+    expect(puts()[0].Item.tags.SS).toEqual(['a', 'b']);
+  });
+
+  test('refuses an edit that needs more than 100 writes', async () => {
+    const many = Array.from({ length: 60 }, (_, i) => item({ user: `old-${i}` }));
+    ddbMock.on(QueryCommand).resolves({ Items: many });
+
+    const result = await handler(editEvent({ sharedWith: { users: Array.from({ length: 50 }, (_, i) => `new-${i}`) } }));
+
+    expect(result.statusCode).toBe(400);
+    expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(0);
   });
 
   test('should return 400 for missing site parameter', async () => {
-    const event = {
-      headers: {
-        Authorization: 'Bearer test-token'
-      },
-      body: JSON.stringify({
-        username: 'newuser',
-        password: 'newpassword'
-      })
-    };
+    const result = await handler({ headers: { Authorization: 'Bearer token' }, body: JSON.stringify({}) });
 
-    const result = await handler(event);
-    
     expect(result.statusCode).toBe(400);
     expect(JSON.parse(result.body).message).toBe('Missing site parameter');
   });
 
   test('should return 400 for invalid site format', async () => {
-    const event = {
-      headers: {
-        Authorization: 'Bearer test-token'
-      },
-      body: JSON.stringify({
-        site: 'example.com', // Missing password_id
-        username: 'newuser',
-        password: 'newpassword'
-      })
-    };
+    const result = await handler(editEvent({ site: 'gmail' }));
 
-    const result = await handler(event);
-    
     expect(result.statusCode).toBe(400);
     expect(JSON.parse(result.body).message).toContain('Invalid site format');
   });
 
   test('should return 400 for notes exceeding max length', async () => {
-    const event = {
-      headers: {
-        Authorization: 'Bearer test-token'
-      },
-      body: JSON.stringify({
-        site: 'example.com#12345',
-        notes: 'a'.repeat(501) // Exceeds 500 character limit
-      })
-    };
+    const result = await handler(editEvent({ notes: 'x'.repeat(501) }));
 
-    const result = await handler(event);
-    
     expect(result.statusCode).toBe(400);
-    expect(JSON.parse(result.body).message).toContain('Notes cannot exceed 500 characters');
+    expect(JSON.parse(result.body).message).toBe('Notes cannot exceed 500 characters');
   });
 
   test('should return 404 when password not found', async () => {
-    // Mock QueryCommand to return empty Items
-    mockSend.mockImplementation((command) => {
-      if (command.constructor?.name === 'QueryCommand') {
-        return Promise.resolve({
-          Items: [],
-          Count: 0
-        });
-      }
-      return Promise.resolve({});
-    });
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
 
-    const event = {
-      headers: {
-        Authorization: 'Bearer test-token'
-      },
-      body: JSON.stringify({
-        site: 'example.com#12345',
-        password: 'newpassword'
-      })
-    };
+    const result = await handler(editEvent({ username: 'bob' }));
 
-    const result = await handler(event);
-    
     expect(result.statusCode).toBe(404);
-    expect(JSON.parse(result.body).message).toBe('Password not found');
   });
 
   test('should return 401 for unauthorized access', async () => {
-    // Make verifyToken reject with Unauthorized error
     utils.verifyToken.mockRejectedValueOnce(new Error('Unauthorized'));
 
-    const event = {
-      headers: {
-        Authorization: 'Bearer invalid-token'
-      },
-      body: JSON.stringify({
-        site: 'example.com#12345',
-        password: 'newpassword'
-      })
-    };
+    const result = await handler(editEvent({}));
 
-    const result = await handler(event);
-    
     expect(result.statusCode).toBe(401);
-    expect(JSON.parse(result.body).message).toBe('Unauthorized');
   });
 
   test('should return 500 for other errors', async () => {
-    // Make the send method reject with an error
-    mockSend.mockImplementation((command) => {
-      if (command.constructor?.name === 'QueryCommand') {
-        // First, return that the password exists
-        return Promise.resolve({
-          Items: [
-            {
-              user_id: { S: 'test-user-id' },
-              site: { S: 'example.com#12345' },
-              username: { S: 'olduser' },
-              password: { S: 'oldpassword' },
-              encrypted: { BOOL: true },
-              subdirectory: { S: 'default' },
-              favorite: { BOOL: false },
-              notes: { S: 'Old notes' },
-              tags: { SS: ['tag1'] },
-              version: { N: '1' },
-              password_id: { S: '12345' },
-              shared_with_groups: { S: 'NONE' },
-              shared_with_users: { S: 'NONE' },
-              shared_with_roles: { M: {} }
-            }
-          ],
-          Count: 1
-        });
-      } else if (command.constructor?.name === 'DeleteItemCommand' || command.constructor?.name === 'PutItemCommand') {
-        return Promise.reject(new Error('Database error'));
-      }
-      return Promise.resolve({});
-    });
+    ddbMock.on(QueryCommand).rejects(new Error('Database error'));
 
-    const event = {
-      headers: {
-        Authorization: 'Bearer test-token'
-      },
-      body: JSON.stringify({
-        site: 'example.com#12345',
-        password: 'newpassword'
-      })
-    };
+    const result = await handler(editEvent({ username: 'bob' }));
 
-    const result = await handler(event);
-    
     expect(result.statusCode).toBe(500);
     expect(JSON.parse(result.body).message).toBe('Database error');
   });

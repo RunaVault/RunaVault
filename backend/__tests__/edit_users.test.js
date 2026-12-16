@@ -49,6 +49,15 @@ const mockFormatResponse = jest.fn();
 
 jest.mock('/opt/utils.js', () => {
   return {
+    // Same rule as the layer: Admin in the token, then (in the layer) in Cognito.
+    requireAdmin: jest.fn(async (decoded) => {
+      if (!(decoded?.['cognito:groups'] || []).includes('Admin')) {
+        const error = new Error('Forbidden: Only Admin users can perform this action');
+        error.statusCode = 403;
+        throw error;
+      }
+      return decoded['cognito:groups'];
+    }),
     getAuthToken: mockGetAuthToken,
     verifyToken: mockVerifyToken,
     parseBody: mockParseBody,

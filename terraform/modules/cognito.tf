@@ -275,12 +275,13 @@ resource "aws_cognito_user_pool_client" "app_client" {
     "ALLOW_ADMIN_USER_PASSWORD_AUTH",
   ]
 
-  allowed_oauth_flows                  = ["code", "implicit"]
+  allowed_oauth_flows                  = ["code"]
   allowed_oauth_flows_user_pool_client = true
   allowed_oauth_scopes                 = ["openid", "email", "profile"]
   callback_urls                        = ["https://${var.frontend_domain}/"]
   logout_urls                          = ["https://${var.frontend_domain}/logout"]
   supported_identity_providers         = ["COGNITO"]
+  prevent_user_existence_errors        = "ENABLED"
   access_token_validity                = 60
   id_token_validity                    = 60
   refresh_token_validity               = 5
@@ -299,7 +300,7 @@ resource "aws_cognito_identity_pool" "main" {
   cognito_identity_providers {
     client_id               = aws_cognito_user_pool_client.app_client.id
     provider_name           = aws_cognito_user_pool.main.endpoint
-    server_side_token_check = false
+    server_side_token_check = true
   }
 
   tags = merge(

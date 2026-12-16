@@ -1,5 +1,8 @@
 import { DynamoDBClient, QueryCommand, PutItemCommand, DeleteItemCommand } from "@aws-sdk/client-dynamodb";
-import { verifyToken, formatResponse, parseBody, getAuthToken } from "/opt/utils.js";
+import {
+  verifyToken, formatResponse, parseBody, getAuthToken,
+  getCurrentGroups, normalizeShareTargets, rolesForGroups, MAX_SHARE_TARGETS,
+} from "/opt/utils.js";
 
 const dynamoDB = new DynamoDBClient({});
 const TABLE_PREFIX = process.env.TABLE_PREFIX || "RunaVault_";
@@ -9,12 +12,6 @@ const rolesToDynamo = (roles) =>
 const rolesToPlain = (rolesMap) =>
   Object.fromEntries(Object.entries(rolesMap).map(([k, v]) => [k, v.S]));
 const withoutNone = (list) => (list[0] === "NONE" ? [] : list);
-
-const validateSharedWith = (sharedWith) => ({
-  users: Array.isArray(sharedWith.users) ? sharedWith.users : [],
-  groups: Array.isArray(sharedWith.groups) ? sharedWith.groups : [],
-  roles: typeof sharedWith.roles === 'object' ? sharedWith.roles : {}
-});
 
 // password_id attribute, else the second-to-last site segment, else the whole site.
 const resolvePasswordId = (item) => {
@@ -49,8 +46,9 @@ const collectShareTargets = (items, attribute) => {
 
 // "NONE" is a placeholder row; drop it when real targets exist.
 const shareTargetsOrNone = (targets) => {
-  if (targets.length === 0) return ["NONE"];
-  return targets.length > 1 ? targets.filter(target => target !== "NONE") : targets;
+  const unique = [...new Set(targets)];
+  if (unique.length === 0) return ["NONE"];
+  return unique.length > 1 ? unique.filter(target => target !== "NONE") : unique;
 };
 
 const buildBaseItem = (userId, baseItem, passwordId, roles, lastModified) => ({
@@ -58,9 +56,7 @@ const buildBaseItem = (userId, baseItem, passwordId, roles, lastModified) => ({
   username: { S: baseItem.username.S },
   password: { S: baseItem.password.S },
   encrypted: { BOOL: baseItem.encrypted?.BOOL ?? true },
-  shared_with_roles: {
-    M: { ...baseItem.shared_with_roles?.M, ...rolesToDynamo(roles) }
-  },
+  shared_with_roles: { M: rolesToDynamo(roles) },
   subdirectory: { S: baseItem.subdirectory?.S || "default" },
   last_modified: { S: lastModified },
   notes: { S: baseItem.notes?.S ?? "" },
@@ -114,16 +110,33 @@ const putShareItem = ({ baseDynamoItem, baseCompositeKey, existingItemIds }, kin
   });
 };
 
-const sharePassword = async ({ userId, passwordId, items, sharedWith, lastModified }) => {
+// The targets and roles of one secret after the share: the stored ones plus the new.
+// A stored role counts only for a group that the secret is shared with now: a role
+// left from a group that was unshared or deleted must not pass to a new group of the
+// same name. A newly added group gets only the role that the request gives it.
+const planShare = (items, sharedWith) => {
+  const storedGroups = [...collectShareTargets(items, "shared_with_groups")];
+  const groups = shareTargetsOrNone([...storedGroups, ...sharedWith.groups]);
+  const users = shareTargetsOrNone([...collectShareTargets(items, "shared_with_users"), ...sharedWith.users]);
+  const storedRoles = items[0].shared_with_roles?.M ? rolesToPlain(items[0].shared_with_roles.M) : {};
+  const roles = rolesForGroups(
+    { ...rolesForGroups(storedRoles, storedGroups), ...sharedWith.roles },
+    groups
+  );
+  return { groups, users, roles };
+};
+
+const targetCount = ({ groups, users }) => withoutNone(groups).length + withoutNone(users).length;
+
+const sharePassword = async ({ userId, passwordId, items, plan, lastModified }) => {
   const baseItem = items[0];
+  const { groups, users, roles } = plan;
+
   const context = {
     baseCompositeKey: resolveBaseCompositeKey(baseItem.site.S, passwordId),
     existingItemIds: new Set(items.map(item => item.site.S)),
-    baseDynamoItem: buildBaseItem(userId, baseItem, passwordId, sharedWith.roles, lastModified),
+    baseDynamoItem: buildBaseItem(userId, baseItem, passwordId, roles, lastModified),
   };
-
-  const groups = shareTargetsOrNone([...collectShareTargets(items, "shared_with_groups"), ...sharedWith.groups]);
-  const users = shareTargetsOrNone([...collectShareTargets(items, "shared_with_users"), ...sharedWith.users]);
 
   await deleteItems(userId, items);
   await Promise.all([
@@ -152,7 +165,9 @@ const sharePassword = async ({ userId, passwordId, items, sharedWith, lastModifi
 };
 
 const statusFromError = (error) => {
+  if (error.statusCode) return error.statusCode;
   if (error.message.includes("Unauthorized")) return 401;
+  if (error.message.includes("Forbidden")) return 403;
   if (error.message.includes("not found")) return 404;
   return 500;
 };
@@ -175,7 +190,11 @@ export const handler = async (event) => {
       return formatResponse(400, { message: "Invalid or missing 'sharedWith' parameter" });
     }
 
-    const validatedSharedWith = validateSharedWith(sharedWith);
+    // A user may share only into groups that they belong to now (normalizeShareTargets
+    // also bounds the number of targets and checks the roles).
+    const requestedGroups = Array.isArray(sharedWith.groups) ? sharedWith.groups : [];
+    const allowedGroups = requestedGroups.length > 0 ? await getCurrentGroups(decoded) : [];
+    const validatedSharedWith = normalizeShareTargets(sharedWith, { allowedGroups });
     if (validatedSharedWith.users.length === 0 && validatedSharedWith.groups.length === 0) {
       return formatResponse(400, { message: "At least one user or group must be specified for sharing" });
     }
@@ -198,12 +217,24 @@ export const handler = async (event) => {
       return formatResponse(404, { message: "No secrets found in the specified directory" });
     }
 
+    // Check every secret before writing any: a secret with more targets than the limit
+    // could no longer be edited (edit_secret writes all of its items in one transaction).
+    const secrets = Object.entries(groupByPasswordId(directoryItems)).map(([passwordId, items]) => ({
+      passwordId, items, plan: planShare(items, validatedSharedWith),
+    }));
+    if (secrets.some(({ plan }) => targetCount(plan) > MAX_SHARE_TARGETS)) {
+      return formatResponse(400, {
+        message: `A secret cannot be shared with more than ${MAX_SHARE_TARGETS} users and groups`,
+      });
+    }
+
+    // One secret at a time, so that a large directory does not send all of its writes
+    // to the table at once.
     const lastModified = new Date().toISOString();
-    const updatedSecrets = await Promise.all(
-      Object.entries(groupByPasswordId(directoryItems)).map(([passwordId, items]) =>
-        sharePassword({ userId, passwordId, items, sharedWith: validatedSharedWith, lastModified })
-      )
-    );
+    const updatedSecrets = [];
+    for (const secret of secrets) {
+      updatedSecrets.push(await sharePassword({ userId, ...secret, lastModified }));
+    }
 
     console.log('Directory sharing completed successfully. Total secrets processed:', updatedSecrets.length);
 

@@ -45,7 +45,11 @@ jest.mock('/opt/utils.js', () => ({
       'cognito:groups': ['group1', 'group2']
     });
   }),
-  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) }))
+  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) })),
+  getCurrentGroups: jest.fn(async (decoded) => decoded?.['cognito:groups'] || []),
+  ...(({ normalizeShareTargets, rolesForGroups, HttpError }) => ({ normalizeShareTargets, rolesForGroups, HttpError }))(
+    jest.requireActual('../layers/nodejs/utils.js')
+  )
 }), { virtual: true });
 
 // Set environment variables

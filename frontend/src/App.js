@@ -897,13 +897,13 @@ const GroupTabs = ({ activeTab, selectedGroup, isCreatingSecret, hasSharedWithMe
   </div>
 );
 
-const UserInfoPanel = ({ userInfo, userTokens, showChangePassword, onShowChangePassword, onRefreshSession }) => {
+const UserInfoPanel = ({ userInfo, userTokens, showChangePassword, onShowChangePassword, onRefreshSession, onPasswordChanged }) => {
   if (showChangePassword) {
     return (
       <ChangePasswordForm
         accessToken={userTokens?.access_token}
         idToken={userTokens?.id_token}
-        onSuccess={() => onShowChangePassword(false)}
+        onSuccess={onPasswordChanged}
         onCancel={() => onShowChangePassword(false)}
       />
     );
@@ -1344,6 +1344,9 @@ function App() {
                       showChangePassword={showChangePassword}
                       onShowChangePassword={setShowChangePassword}
                       onRefreshSession={refreshSessionAndData}
+                      // A password change ends every session (GlobalSignOut revokes all
+                      // refresh tokens), so a stolen token stops working too.
+                      onPasswordChanged={signOut}
                     />
                   )}
                   {(activeTab === "secrets" || activeTab === "shared-with-me") && (

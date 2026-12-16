@@ -1,5 +1,5 @@
 import { CognitoIdentityProviderClient, AdminAddUserToGroupCommand } from "@aws-sdk/client-cognito-identity-provider";
-import { verifyToken, formatResponse, parseBody, getAuthToken } from "/opt/utils.js";
+import { verifyToken, formatResponse, parseBody, getAuthToken, requireAdmin } from "/opt/utils.js";
 
 const { USER_POOL_ID, AWS_REGION } = process.env;
 const cognito = new CognitoIdentityProviderClient({ region: AWS_REGION });
@@ -10,10 +10,7 @@ export const handler = async (event) => {
     const decodedToken = await verifyToken(token);
     const currentUser = decodedToken.sub;
 
-    const userGroups = decodedToken["cognito:groups"] || [];
-    if (!userGroups.includes("Admin")) {
-      return formatResponse(403, { message: "Forbidden: Only Admin users can perform this action" });
-    }
+    await requireAdmin(decodedToken);
 
     const { username, groups } = parseBody(event.body);
     if (!username || !Array.isArray(groups) || groups.length === 0) {
@@ -42,7 +39,7 @@ export const handler = async (event) => {
     });
   } catch (error) {
     console.error("Error:", error.message);
-    const statusCode = error.message.includes("Unauthorized") ? 401 : 400;
+    const statusCode = error.statusCode || (error.message.includes("Unauthorized") ? 401 : 400);
     return formatResponse(statusCode, { message: error.message });
   }
 };

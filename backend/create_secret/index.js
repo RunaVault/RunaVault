@@ -3,13 +3,58 @@ import {
   GetItemCommand,
   PutItemCommand,
 } from "@aws-sdk/client-dynamodb";
-import { verifyToken, formatResponse, parseBody, getAuthToken } from "/opt/utils.js";
+import {
+  verifyToken, formatResponse, parseBody, getAuthToken,
+  getCurrentGroups, normalizeShareTargets, HttpError,
+} from "/opt/utils.js";
 import { v4 as uuidv4 } from 'uuid';
 
 const dynamoDB = new DynamoDBClient({});
 const TABLE_PREFIX = process.env.TABLE_PREFIX || "RunaVault_";
 
 const MAX_NOTES_LENGTH = 500;
+const MAX_SITE_LENGTH = 512;
+const MAX_SUBDIRECTORY_LENGTH = 256;
+const MAX_USERNAME_LENGTH = 512;
+const MAX_PASSWORD_LENGTH = 100_000;
+const MAX_TAGS = 50;
+const MAX_TAG_LENGTH = 100;
+
+const normalizeTags = (tags) => {
+  if (!Array.isArray(tags)) throw new HttpError(400, "tags must be an array");
+  const unique = [];
+  for (const tag of tags) {
+    if (typeof tag !== "string" || !tag.trim() || tag.length > MAX_TAG_LENGTH || tag === "NONE") {
+      throw new HttpError(400, "Invalid tag");
+    }
+    if (!unique.includes(tag)) unique.push(tag);
+  }
+  if (unique.length > MAX_TAGS) throw new HttpError(400, `Cannot have more than ${MAX_TAGS} tags`);
+  return unique;
+};
+
+const validateFields = ({ site, username, subdirectory, notes, favorite, encrypted }) => {
+  if (typeof site !== "string" || site.length > MAX_SITE_LENGTH) {
+    throw new HttpError(400, "Invalid site parameter");
+  }
+  if (typeof username !== "string" || username.length > MAX_USERNAME_LENGTH) {
+    throw new HttpError(400, "Invalid username");
+  }
+  if (typeof subdirectory !== "string" || subdirectory.length > MAX_SUBDIRECTORY_LENGTH) {
+    throw new HttpError(400, "Invalid subdirectory");
+  }
+  if (typeof notes !== "string" || notes.length > MAX_NOTES_LENGTH) {
+    throw new HttpError(400, `Notes cannot exceed ${MAX_NOTES_LENGTH} characters`);
+  }
+  if (typeof favorite !== "boolean" || typeof encrypted !== "boolean") {
+    throw new HttpError(400, "favorite and encrypted must be booleans");
+  }
+  // "#" separates the parts of the item key (site#subdirectory#password_id#group:...):
+  // inside a site or subdirectory it would be read as a separator.
+  if (site.includes("#") || subdirectory.includes("#")) {
+    throw new HttpError(400, "site and subdirectory cannot contain '#'");
+  }
+};
 
 // Normalise the encrypted password payload to the string stored in DynamoDB.
 // Throws on malformed JSON so the handler can reply 400.
@@ -75,7 +120,9 @@ const toResponseBody = (item, users, groups) => ({
 });
 
 const statusFromError = (error) => {
+  if (error.statusCode) return error.statusCode;
   if (error.message.includes("Unauthorized")) return 401;
+  if (error.message.includes("Forbidden")) return 403;
   if (error.message.includes("not found")) return 404;
   return 500;
 };
@@ -103,17 +150,23 @@ export const handler = async (event) => {
         message: "Missing required parameters: site, username, and password are required",
       });
     }
-    if (notes && notes.length > MAX_NOTES_LENGTH) {
-      return formatResponse(400, {
-        message: `Notes cannot exceed ${MAX_NOTES_LENGTH} characters`
-      });
-    }
+    validateFields({ site, username, subdirectory, notes, favorite, encrypted });
+    const uniqueTags = normalizeTags(tags);
+
+    // A user may share only into groups that they belong to now.
+    const requestedGroups = Array.isArray(sharedWith?.groups) ? sharedWith.groups : [];
+    const allowedGroups = requestedGroups.length > 0 ? await getCurrentGroups(decoded) : [];
+    const shareTargets = normalizeShareTargets(sharedWith, { allowedGroups });
+
     let passwordString;
     try {
       passwordString = serializePassword(rawPassword);
     } catch (e) {
       console.error("Failed to parse password:", e);
       return formatResponse(400, { message: "Invalid password format" });
+    }
+    if (passwordString.length > MAX_PASSWORD_LENGTH) {
+      return formatResponse(400, { message: "Password payload is too large" });
     }
 
     const lastModified = new Date().toISOString();
@@ -128,20 +181,20 @@ export const handler = async (event) => {
       encrypted: { BOOL: encrypted },
       shared_with_roles: {
         M: Object.fromEntries(
-          Object.entries(sharedWith.roles).map(([k, v]) => [k, { S: v }])
+          Object.entries(shareTargets.roles).map(([k, v]) => [k, { S: v }])
         ),
       },
       subdirectory: { S: subdirectory || "default" },
       last_modified: { S: lastModified },
       notes: { S: notes },
-      tags: { SS: tags.length ? tags : ["NONE"] },
+      tags: { SS: uniqueTags.length ? uniqueTags : ["NONE"] },
       favorite: { BOOL: favorite },
       version: { N: version.toString() },
       password_id: { S: passwordId },
     };
 
-    const groups = orNone(sharedWith.groups);
-    const users = orNone(sharedWith.users);
+    const groups = orNone(shareTargets.groups);
+    const users = orNone(shareTargets.users);
 
     await Promise.all([
       ...groups.map((group) => putShareItem(userId, baseDynamoItem, baseCompositeKey, "group", group)),

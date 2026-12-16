@@ -13,7 +13,8 @@ module "list_user_groups_function" {
         Effect = "Allow"
         Action = [
           "cognito-idp:AdminListGroupsForUser",
-          "cognito-idp:ListUsers"
+          "cognito-idp:ListUsers",
+          "cognito-idp:AdminGetUser"
         ]
         Resource = [
           "arn:aws:cognito-idp:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:userpool/${aws_cognito_user_pool.main.id}"

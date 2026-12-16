@@ -1,5 +1,5 @@
 import { CognitoIdentityProviderClient, ListGroupsCommand } from "@aws-sdk/client-cognito-identity-provider";
-import { verifyToken, formatResponse, getAuthToken } from "/opt/utils.js";
+import { verifyToken, formatResponse, getAuthToken, requireAdmin } from "/opt/utils.js";
 
 const poolData = {
   userPoolId: process.env.USER_POOL_ID,
@@ -22,7 +22,8 @@ const listAllGroups = async (nextToken) => {
 export const handler = async (event) => {
   try {
     const token = getAuthToken(event);
-    await verifyToken(token);
+    const decoded = await verifyToken(token);
+    await requireAdmin(decoded);
 
     const groups = await listAllGroups();
     groups.sort((a, b) => a.GroupName.localeCompare(b.GroupName));
@@ -32,7 +33,7 @@ export const handler = async (event) => {
     });
 
   } catch (error) {
-    const statusCode = error.message.includes("Unauthorized") ? 401 : 500;
+    const statusCode = error.statusCode || (error.message.includes("Unauthorized") ? 401 : 500);
     return formatResponse(statusCode, { 
       message: error.message || "Internal Server Error" 
     });

@@ -39,11 +39,16 @@ jest.mock('/opt/utils.js', () => ({
     if (!token || token === 'invalid') return Promise.reject(new Error('Unauthorized'));
     return Promise.resolve({
       sub: 'user1',
-      'cognito:groups': ['Users']
+      username: 'user1',
+      'cognito:groups': ['Users', 'Group1', 'Group2']
     });
   }),
   parseBody: jest.fn((body) => JSON.parse(body || '{}')),
-  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) }))
+  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) })),
+  getCurrentGroups: jest.fn(async (decoded) => decoded?.['cognito:groups'] || []),
+  ...(({ normalizeShareTargets, rolesForGroups, HttpError, MAX_SHARE_TARGETS }) => ({ normalizeShareTargets, rolesForGroups, HttpError, MAX_SHARE_TARGETS }))(
+    jest.requireActual('../layers/nodejs/utils.js')
+  )
 }), { virtual: true });
 
 // Import utils
@@ -281,7 +286,7 @@ describe('share_directory Lambda', () => {
   });
 
   // New test for handling sharedWith with invalid roles
-  it('should handle sharedWith with invalid roles', async () => {
+  it('should reject sharedWith with invalid roles', async () => {
     const event = {
       headers: { Authorization: 'Bearer validToken' },
       body: JSON.stringify({
@@ -319,9 +324,9 @@ describe('share_directory Lambda', () => {
     mockSend.mockResolvedValue({});
 
     const response = await handler(event);
-    expect(response.statusCode).toBe(200);
+    expect(response.statusCode).toBe(400);
     const responseBody = JSON.parse(response.body);
-    expect(responseBody.message).toBe('Directory shared successfully');
+    expect(responseBody.message).toBe('sharedWith.roles must be an object');
   });
 
   // Test for handling default subdirectory
@@ -568,6 +573,112 @@ describe('share_directory Lambda', () => {
     const newGroupItem = putFor('example.com#password123#group:Group1');
     expect(newGroupItem.Item.shared_with_groups).toEqual({ S: 'Group1' });
     expect(newGroupItem.ConditionExpression).toBe('attribute_not_exists(user_id) AND attribute_not_exists(site)');
+  });
+
+  describe('group membership, roles and limits', () => {
+    const storedItem = (extra = {}) => ({
+      user_id: { S: 'user1' },
+      site: { S: 'example.com#work#password123#group:Group1' },
+      username: { S: 'testuser' },
+      password: { S: JSON.stringify({ encryptedPassword: 'encrypted-data' }) },
+      subdirectory: { S: 'work' },
+      shared_with_users: { S: 'NONE' },
+      shared_with_groups: { S: 'Group1' },
+      shared_with_roles: { M: { Group1: { S: 'viewer' }, OldGroup: { S: 'editor' } } },
+      version: { N: '1' },
+      password_id: { S: 'password123' },
+      ...extra,
+    });
+    const shareEvent = (sharedWith) => ({
+      headers: { Authorization: 'Bearer validToken' },
+      body: JSON.stringify({ subdirectory: 'work', sharedWith }),
+    });
+    const putCommands = () => mockSend.mock.calls
+      .map(([command]) => command)
+      .filter(command => command.constructor.name === 'PutItemCommand');
+
+    it('refuses a group the user does not belong to, before reading anything', async () => {
+      const response = await handler(shareEvent({ users: [], groups: ['Admin'] }));
+
+      expect(response.statusCode).toBe(403);
+      expect(JSON.parse(response.body).message).toContain('Admin');
+      expect(mockSend).not.toHaveBeenCalled();
+    });
+
+    it('uses current membership, not the group claim of the token', async () => {
+      utils.getCurrentGroups.mockResolvedValueOnce(['Users']);
+
+      const response = await handler(shareEvent({ users: [], groups: ['Group1'] }));
+
+      expect(response.statusCode).toBe(403);
+      expect(mockSend).not.toHaveBeenCalled();
+    });
+
+    it('refuses more than 50 share targets', async () => {
+      const users = Array.from({ length: 51 }, (_, i) => `user-${i}`);
+
+      const response = await handler(shareEvent({ users, groups: [] }));
+
+      expect(response.statusCode).toBe(400);
+      expect(mockSend).not.toHaveBeenCalled();
+    });
+
+    it('keeps only roles of groups the secret is shared with', async () => {
+      mockSend.mockResolvedValueOnce({ Items: [storedItem()] });
+      mockSend.mockResolvedValue({});
+
+      const response = await handler(shareEvent({
+        users: [], groups: ['Group2'], roles: { Group2: 'editor', Unshared: 'editor' },
+      }));
+
+      expect(response.statusCode).toBe(200);
+      // OldGroup (stored, but not shared) and Unshared (not shared) lose their roles.
+      expect(putCommands()[0].Item.shared_with_roles.M).toEqual({
+        Group1: { S: 'viewer' },
+        Group2: { S: 'editor' },
+      });
+    });
+
+    it('does not give a newly added group the role stored for an old group of that name', async () => {
+      utils.getCurrentGroups.mockResolvedValueOnce(['Group1', 'OldGroup']);
+      mockSend.mockResolvedValueOnce({ Items: [storedItem()] });
+      mockSend.mockResolvedValue({});
+
+      const response = await handler(shareEvent({ users: [], groups: ['OldGroup'] }));
+
+      expect(response.statusCode).toBe(200);
+      // OldGroup's stored "editor" role is from before; the request gave it none.
+      expect(putCommands()[0].Item.shared_with_roles.M).toEqual({ Group1: { S: 'viewer' } });
+    });
+
+    it('refuses a share that takes a secret past 50 targets, before writing anything', async () => {
+      const stored = Array.from({ length: 45 }, (_, i) => storedItem({
+        site: { S: `example.com#work#password123#user:old-${i}` },
+        shared_with_users: { S: `old-${i}` },
+        shared_with_groups: { S: 'NONE' },
+      }));
+      mockSend.mockResolvedValueOnce({ Items: stored });
+      mockSend.mockResolvedValue({});
+
+      const users = Array.from({ length: 10 }, (_, i) => `new-${i}`);
+      const response = await handler(shareEvent({ users, groups: [] }));
+
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.body).message).toBe('A secret cannot be shared with more than 50 users and groups');
+      // Only the query: no delete and no put.
+      expect(mockSend).toHaveBeenCalledTimes(1);
+    });
+
+    it('writes one item for a group that is both stored and requested', async () => {
+      mockSend.mockResolvedValueOnce({ Items: [storedItem()] });
+      mockSend.mockResolvedValue({});
+
+      await handler(shareEvent({ users: [], groups: ['Group1', 'Group1'] }));
+
+      const groupKeys = putCommands().map(command => command.Item.site.S)
+        .filter(site => site.endsWith('#group:Group1'));
+      expect(groupKeys).toHaveLength(1);
+    });
   });
 
   // New test for handling error during delete operations

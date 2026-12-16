@@ -1,16 +1,32 @@
-// Mock AWS SDK
-const mockSend = jest.fn().mockResolvedValue({});
+// Mock AWS SDK. GetGroup answers "not found" unless a test says otherwise.
+const mockGroupNotFound = () => Object.assign(new Error('Group not found'), { name: 'ResourceNotFoundException' });
+const mockSend = jest.fn((command) =>
+  command.kind === 'GetGroup' ? Promise.reject(mockGroupNotFound()) : Promise.resolve({}));
 
 jest.mock('@aws-sdk/client-cognito-identity-provider', () => ({
   __esModule: true,
   CognitoIdentityProviderClient: jest.fn().mockImplementation(() => ({
     send: mockSend
   })),
-  CreateGroupCommand: jest.fn().mockImplementation(params => ({ params }))
+  CreateGroupCommand: jest.fn().mockImplementation(params => ({ params, kind: 'CreateGroup' })),
+  GetGroupCommand: jest.fn().mockImplementation(params => ({ params, kind: 'GetGroup' }))
 }));
+
+jest.mock('/opt/groupShares.js', () => ({
+  removeGroupShares: jest.fn().mockResolvedValue(0)
+}), { virtual: true });
 
 // Mock utils module
 jest.mock('/opt/utils.js', () => ({
+  // Same rule as the layer: Admin in the token, then (in the layer) in Cognito.
+  requireAdmin: jest.fn(async (decoded) => {
+    if (!(decoded?.['cognito:groups'] || []).includes('Admin')) {
+      const error = new Error('Forbidden: Only Admin users can perform this action');
+      error.statusCode = 403;
+      throw error;
+    }
+    return decoded['cognito:groups'];
+  }),
   __esModule: true,
   getAuthToken: jest.fn((event) => event.headers?.Authorization?.replace('Bearer ', '') || ''),
   verifyToken: jest.fn((token) => token ? {
@@ -26,11 +42,13 @@ jest.mock('/opt/utils.js', () => ({
 let handler;
 import { CognitoIdentityProviderClient, CreateGroupCommand } from '@aws-sdk/client-cognito-identity-provider';
 import * as utils from '/opt/utils.js';
+import { removeGroupShares } from '/opt/groupShares.js';
 
 // Set up environment variables
 process.env.USER_POOL_ID = 'test-user-pool-id';
 
 beforeAll(async () => {
+  console.error = jest.fn();
   // Dynamically import the handler after mocks are set
   handler = (await import('../create_group/index.js')).handler;
 });
@@ -57,7 +75,9 @@ describe('create_group Lambda', () => {
     
     expect(utils.getAuthToken).toHaveBeenCalledWith(event);
     expect(utils.verifyToken).toHaveBeenCalledWith('test-token');
-    expect(mockSend).toHaveBeenCalledTimes(1);
+    // GetGroup, then CreateGroup
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(removeGroupShares).toHaveBeenCalledWith('TestGroup');
     
     expect(CreateGroupCommand).toHaveBeenCalledWith({
       GroupName: 'TestGroup',
@@ -85,7 +105,7 @@ describe('create_group Lambda', () => {
 
     const result = await handler(event);
     
-    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(mockSend).toHaveBeenCalledTimes(2);
     expect(CreateGroupCommand).toHaveBeenCalledWith({
       GroupName: 'MinimalGroup',
       UserPoolId: 'test-user-pool-id',
@@ -121,6 +141,17 @@ describe('create_group Lambda', () => {
     expect(JSON.parse(result.body)).toEqual({
       message: 'Forbidden: Only Admin users can perform this action'
     });
+  });
+
+  test('should refuse the reserved NONE group name', async () => {
+    const result = await handler({
+      headers: { Authorization: 'Bearer test-token' },
+      body: JSON.stringify({ groupName: 'NONE' })
+    });
+
+    expect(result.statusCode).toBe(400);
+    expect(JSON.parse(result.body).message).toBe('Invalid groupName: NONE is reserved');
+    expect(mockSend).not.toHaveBeenCalled();
   });
 
   test('should return 400 for missing groupName', async () => {
@@ -175,5 +206,55 @@ describe('create_group Lambda', () => {
     
     expect(result.statusCode).toBe(500);
     expect(JSON.parse(result.body).message).toBe('Service error');
+  });
+
+  test('should refuse a group that exists, without touching its shares', async () => {
+    mockSend.mockResolvedValueOnce({ Group: { GroupName: 'TestGroup' } });
+
+    const result = await handler({
+      headers: { Authorization: 'Bearer test-token' },
+      body: JSON.stringify({ groupName: 'TestGroup' })
+    });
+
+    expect(result.statusCode).toBe(409);
+    expect(removeGroupShares).not.toHaveBeenCalled();
+    expect(CreateGroupCommand).not.toHaveBeenCalled();
+  });
+
+  test('should remove shares left by a deleted group of the same name before creating it', async () => {
+    removeGroupShares.mockResolvedValueOnce(3);
+    console.warn = jest.fn();
+
+    const result = await handler({
+      headers: { Authorization: 'Bearer test-token' },
+      body: JSON.stringify({ groupName: 'Reused' })
+    });
+
+    expect(result.statusCode).toBe(200);
+    expect(removeGroupShares).toHaveBeenCalledWith('Reused');
+    expect(removeGroupShares.mock.invocationCallOrder[0])
+      .toBeLessThan(CreateGroupCommand.mock.invocationCallOrder[0]);
+  });
+
+  test('should not create the group when removing old shares fails', async () => {
+    removeGroupShares.mockRejectedValueOnce(new Error('DynamoDB error'));
+
+    const result = await handler({
+      headers: { Authorization: 'Bearer test-token' },
+      body: JSON.stringify({ groupName: 'Reused' })
+    });
+
+    expect(result.statusCode).toBe(500);
+    expect(CreateGroupCommand).not.toHaveBeenCalled();
+  });
+
+  test('should return 400 for a groupName that is not a string', async () => {
+    const result = await handler({
+      headers: { Authorization: 'Bearer test-token' },
+      body: JSON.stringify({ groupName: ['a'] })
+    });
+
+    expect(result.statusCode).toBe(400);
+    expect(mockSend).not.toHaveBeenCalled();
   });
 });

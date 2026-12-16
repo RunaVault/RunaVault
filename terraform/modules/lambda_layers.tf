@@ -28,7 +28,7 @@ data "archive_file" "lambda_layer" {
 
 resource "aws_lambda_layer_version" "nodejs_common_layer" {
   layer_name          = "nodejs-common-layer"
-  description         = "Lambda Layer for common Node.js modules (jsonwebtoken, jwks-rsa)"
+  description         = "Lambda Layer for common Node.js modules (jsonwebtoken, jwks-rsa, Cognito SDK)"
   filename            = data.archive_file.lambda_layer.output_path
   source_code_hash    = data.archive_file.lambda_layer.output_base64sha256
   compatible_runtimes = ["nodejs24.x"]

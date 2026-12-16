@@ -16,6 +16,7 @@ const mockFormatResponse = jest.fn((statusCode, body) => ({
 }));
 const mockParseBody = jest.fn();
 const mockGetAuthToken = jest.fn();
+const mockGetCurrentGroups = jest.fn();
 
 jest.mock("/opt/utils.js", () => ({
   __esModule: true,
@@ -23,6 +24,7 @@ jest.mock("/opt/utils.js", () => ({
   formatResponse: mockFormatResponse,
   parseBody: mockParseBody,
   getAuthToken: mockGetAuthToken,
+  getCurrentGroups: mockGetCurrentGroups,
 }), { virtual: true });
 
 const ddbMock = mockClient(DynamoDBClient);
@@ -41,6 +43,7 @@ describe("GetSecret Handler", () => {
     mockFormatResponse.mockClear();
     mockParseBody.mockClear();
     mockGetAuthToken.mockClear().mockReturnValue("valid-token");
+    mockGetCurrentGroups.mockReset().mockResolvedValue([]);
     // TABLE_PREFIX is now set at the top and does not need to be set here
   });
 
@@ -209,6 +212,9 @@ describe("GetSecret Handler", () => {
       body: JSON.stringify({ site: mockSite, subdirectory: mockSubdirectory })
     };
     mockParseBody.mockReturnValue({ site: mockSite, subdirectory: mockSubdirectory });
+    mockGetCurrentGroups.mockResolvedValue([mockGroupId, "group2"]);
+    // Other groups have no shares.
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
 
     // Direct secret not found
     ddbMock.on(GetItemCommand, {
@@ -245,7 +251,9 @@ describe("GetSecret Handler", () => {
     await handler(event);
 
     expect(ddbMock).toHaveReceivedCommandTimes(GetItemCommand, 1);
-    expect(ddbMock).toHaveReceivedCommandTimes(QueryCommand, 2);
+    // The own-key query, then one index query for each group: every group is searched
+    // so that two matching shares are detected instead of returning the first.
+    expect(ddbMock).toHaveReceivedCommandTimes(QueryCommand, 3);
     expect(mockFormatResponse).toHaveBeenCalledWith(200, {
       site: mockSite,
       username: mockUsername,
@@ -273,6 +281,7 @@ describe("GetSecret Handler", () => {
       body: JSON.stringify({ site: mockSite })
     };
     mockParseBody.mockReturnValue({ site: mockSite });
+    mockGetCurrentGroups.mockResolvedValue(["group1"]);
 
     ddbMock.on(GetItemCommand, {
       TableName: `${process.env.TABLE_PREFIX}passwords`,
@@ -303,126 +312,6 @@ describe("GetSecret Handler", () => {
     expect(mockFormatResponse).toHaveBeenCalledWith(404, { message: "Password not found" });
   });
 
-  test("should correctly parse space-separated string for cognito:groups and find secret", async () => {
-    const mockUserId = "test-user-id";
-    const mockSite = "group-site-spacestring.com";
-    const mockGroupId = "groupAlpha";
-    const ownerOfSharedSecret = "owner-user-id";
-    const mockUsername = "sharedUserSpace";
-    const groupEncryptedPassword = "groupAlphaSpecificPassword";
-    const originalPasswordData = { 
-        encryptedPassword: "originalOwnerPassword", 
-        sharedWith: { 
-            groups: [{ groupId: mockGroupId, encryptedPassword: groupEncryptedPassword }]
-        } 
-    };
-    
-    const event = {
-      headers: { Authorization: "Bearer valid-token" },
-      requestContext: {
-        authorizer: {
-          jwt: {
-            claims: { sub: mockUserId, "cognito:groups": "groupBeta  groupAlpha groupGamma" } 
-          }
-        }
-      },
-      body: JSON.stringify({ site: mockSite, subdirectory: "default" })
-    };
-    mockParseBody.mockReturnValue({ site: mockSite, subdirectory: "default" });
-
-    const groupBetaEncryptedPassword = "groupBetaSpecificPassword";
-    const groupBetaOriginalPasswordData = { 
-        encryptedPassword: "originalOwnerPasswordForBeta", 
-        sharedWith: { 
-        groups: [{ groupId: "groupBeta", encryptedPassword: groupBetaEncryptedPassword }]
-    } 
-    };
-    const groupBetaSecretItem = {
-    user_id: { S: ownerOfSharedSecret },
-    site: { S: `${mockSite}#default` }, 
-    username: { S: mockUsername },
-    password: { S: JSON.stringify(groupBetaOriginalPasswordData) },
-        subdirectory: { S: "default" },
-        shared_with_groups: { SS: ["groupBeta"] }
-    };
-
-    // Direct secret not found
-    ddbMock.on(GetItemCommand, {
-    TableName: `${process.env.TABLE_PREFIX}passwords`,
-    Key: { user_id: { S: mockUserId }, site: { S: mockSite } },
-    }).resolves({});
-    // Direct group query returns empty
-    ddbMock.on(QueryCommand, {
-        TableName: `${process.env.TABLE_PREFIX}passwords`,
-      KeyConditionExpression: "user_id = :user_id AND site = :site",
-    ExpressionAttributeValues: { ":user_id": { S: mockUserId }, ":site": { S: mockSite } },
-    }).resolves({ Items: [] });
-
-    // groupBeta returns the secret
-    ddbMock.on(QueryCommand, {
-    TableName: `${process.env.TABLE_PREFIX}passwords`,
-      IndexName: "shared_with_groups-index",
-        KeyConditionExpression: "shared_with_groups = :group_id",
-        FilterExpression: "subdirectory = :subdirectory",
-        ExpressionAttributeValues: {
-            ":group_id": { S: "groupBeta" },
-           ":subdirectory": { S: "default" },
-    },
-    }).resolves({ Items: [groupBetaSecretItem] });
-    
-    // groupAlpha returns empty
-    ddbMock.on(QueryCommand, {
-    TableName: `${process.env.TABLE_PREFIX}passwords`,
-    IndexName: "shared_with_groups-index",
-    KeyConditionExpression: "shared_with_groups = :group_id",
-        FilterExpression: "subdirectory = :subdirectory",
-        ExpressionAttributeValues: {
-            ":group_id": { S: "groupAlpha" }, // mockGroupId is 'groupAlpha'
-            ":subdirectory": { S: "default" },
-        },
-    }).resolves({ Items: [] });
-    
-    // groupGamma returns empty (handler should stop after finding secret with groupBeta)
-     ddbMock.on(QueryCommand, {
-    TableName: `${process.env.TABLE_PREFIX}passwords`,
-        IndexName: "shared_with_groups-index",
-        KeyConditionExpression: "shared_with_groups = :group_id",
-        FilterExpression: "subdirectory = :subdirectory",
-      ExpressionAttributeValues: {
-          ":group_id": { S: "groupGamma" },
-          ":subdirectory": { S: "default" },
-      },
-    }).resolves({ Items: [] });
-
-    await handler(event);
-
-    // 1st QueryCommand is direct group, 2nd is groupBeta
-    expect(ddbMock).toHaveReceivedNthSpecificCommandWith(2, QueryCommand, {
-        TableName: `${process.env.TABLE_PREFIX}passwords`,
-        IndexName: "shared_with_groups-index",
-        KeyConditionExpression: "shared_with_groups = :group_id",
-        FilterExpression: "subdirectory = :subdirectory",
-        ExpressionAttributeValues: { ":group_id": { S: "groupBeta" }, ":subdirectory": { S: "default" } }
-    });
-    // Handler should not query for groupAlpha or groupGamma if groupBeta finds the secret
-    expect(ddbMock).not.toHaveReceivedCommandWith(QueryCommand, {
-        ExpressionAttributeValues: { ":group_id": { S: "groupAlpha" }, ":subdirectory": { S: "default" } }
-    });
-    expect(ddbMock).not.toHaveReceivedCommandWith(QueryCommand, {
-        ExpressionAttributeValues: { ":group_id": { S: "groupGamma" }, ":subdirectory": { S: "default" } }
-    });
-    
-    expect(mockFormatResponse).toHaveBeenCalledWith(200, {
-      site: mockSite,
-      username: mockUsername,
-      subdirectory: "default",
-      password: JSON.stringify({
-        encryptedPassword: groupBetaEncryptedPassword,
-        sharedWith: groupBetaOriginalPasswordData.sharedWith
-      }),
-    });
-  });
-
   test("should return 500 if direct item is found but password data is incomplete", async () => {
     const mockUserId = "test-user-id";
     const mockSite = "incomplete-data.com";
@@ -447,49 +336,102 @@ describe("GetSecret Handler", () => {
     expect(mockFormatResponse).toHaveBeenCalledWith(500, { message: "Secret data is incomplete in the database" });
   });
 
-  describe("cognito:groups claim parsing", () => {
-    const mockUserId = "test-user-id";
-    const mockSite = "claims-site.com";
-
-    const runWithGroupsClaim = async (groupsClaim) => {
-      const event = {
+  describe("group shares", () => {
+    const userId = "member-id";
+    const site = "team-site.com";
+    const groupItem = (owner, passwordId, password = "pw") => ({
+      user_id: { S: owner },
+      site: { S: `${site}#${passwordId}#group:team` },
+      username: { S: `user-of-${owner}` },
+      password: { S: JSON.stringify({ encryptedPassword: password }) },
+      subdirectory: { S: "default" },
+      password_id: { S: passwordId },
+    });
+    const request = (body) => {
+      mockParseBody.mockReturnValue({ site, ...body });
+      return handler({
         headers: { Authorization: "Bearer valid-token" },
-        requestContext: {
-          authorizer: { jwt: { claims: { sub: mockUserId, "cognito:groups": groupsClaim } } }
-        },
-        body: JSON.stringify({ site: mockSite })
-      };
-      mockParseBody.mockReturnValue({ site: mockSite });
-      ddbMock.on(GetItemCommand).resolves({});
-      ddbMock.on(QueryCommand).resolves({ Items: [] });
-
-      await handler(event);
-
-      return ddbMock
-        .commandCalls(QueryCommand)
-        .filter(call => call.args[0].input.IndexName === "shared_with_groups-index")
-        .map(call => call.args[0].input.ExpressionAttributeValues[":group_id"].S);
+        requestContext: { authorizer: { jwt: { claims: { sub: userId, "cognito:groups": ["team"] } } } },
+        body: JSON.stringify({ site, ...body }),
+      });
     };
+    const indexQueries = () => ddbMock.commandCalls(QueryCommand)
+      .filter(call => call.args[0].input.IndexName === "shared_with_groups-index");
 
-    test("falls back to space-separated groups when a bracketed claim is not valid JSON", async () => {
-      const queriedGroups = await runWithGroupsClaim("[Admins Editors");
+    beforeEach(() => {
+      mockVerifyToken.mockResolvedValue({ sub: userId, username: "member", "cognito:groups": ["team"] });
+      ddbMock.on(GetItemCommand).resolves({});
+      ddbMock.on(QueryCommand, { KeyConditionExpression: "user_id = :user_id AND site = :site" })
+        .resolves({ Items: [] });
+    });
 
-      expect(queriedGroups).toEqual(["Admins", "Editors"]);
+    test("uses current Cognito membership, not the group claim of the token", async () => {
+      mockGetCurrentGroups.mockResolvedValue([]);
+      ddbMock.on(QueryCommand, { IndexName: "shared_with_groups-index" })
+        .resolves({ Items: [groupItem("owner", "pw1")] });
+
+      await request({});
+
+      expect(mockGetCurrentGroups).toHaveBeenCalledWith(expect.objectContaining({ sub: userId }));
+      expect(indexQueries()).toHaveLength(0);
       expect(mockFormatResponse).toHaveBeenCalledWith(404, { message: "Password not found" });
     });
 
-    test("treats a bracketed single-group claim that is not valid JSON as one group", async () => {
-      const queriedGroups = await runWithGroupsClaim("[Admins");
+    test("refuses to guess when two owners share the same site name into the group", async () => {
+      mockGetCurrentGroups.mockResolvedValue(["team"]);
+      ddbMock.on(QueryCommand, { IndexName: "shared_with_groups-index" })
+        .resolves({ Items: [groupItem("attacker", "pw9", "planted"), groupItem("owner", "pw1", "real")] });
 
-      expect(queriedGroups).toEqual(["Admins"]);
+      await request({});
+
+      expect(mockFormatResponse).toHaveBeenCalledWith(409, {
+        message: "Conflict: More than one shared secret matches. Give user_id and password_id",
+      });
+    });
+
+    test("returns the secret of the owner that the request names", async () => {
+      mockGetCurrentGroups.mockResolvedValue(["team"]);
+      ddbMock.on(QueryCommand, { IndexName: "shared_with_groups-index" })
+        .resolves({ Items: [groupItem("attacker", "pw9", "planted"), groupItem("owner", "pw1", "real")] });
+
+      await request({ user_id: "owner" });
+
+      const [status, body] = mockFormatResponse.mock.calls.at(-1);
+      expect(status).toBe(200);
+      expect(body.username).toBe("user-of-owner");
+      expect(JSON.parse(body.password).encryptedPassword).toBe("real");
+      // The caller's own partition is not searched for another owner's secret.
+      expect(ddbMock).toHaveReceivedCommandTimes(GetItemCommand, 0);
+    });
+
+    test("matches the password_id when it is given", async () => {
+      mockGetCurrentGroups.mockResolvedValue(["team"]);
+      ddbMock.on(QueryCommand, { IndexName: "shared_with_groups-index" })
+        .resolves({ Items: [groupItem("owner", "pw1", "first"), groupItem("owner", "pw2", "second")] });
+
+      await request({ user_id: "owner", password_id: "pw2" });
+
+      const [status, body] = mockFormatResponse.mock.calls.at(-1);
+      expect(status).toBe(200);
+      expect(JSON.parse(body.password).encryptedPassword).toBe("second");
+    });
+
+    test("returns 404 when no share of the named owner matches", async () => {
+      mockGetCurrentGroups.mockResolvedValue(["team"]);
+      ddbMock.on(QueryCommand, { IndexName: "shared_with_groups-index" })
+        .resolves({ Items: [groupItem("attacker", "pw9")] });
+
+      await request({ user_id: "owner" });
+
       expect(mockFormatResponse).toHaveBeenCalledWith(404, { message: "Password not found" });
     });
 
-    test("ignores empty and non-string group entries", async () => {
-      const queriedGroups = await runWithGroupsClaim(["Admins", null, "", "[]"]);
+    test("returns the status of a membership error, such as a disabled account", async () => {
+      mockGetCurrentGroups.mockRejectedValue(Object.assign(new Error("Forbidden: Account is disabled"), { statusCode: 403 }));
 
-      expect(queriedGroups).toEqual(["Admins"]);
-      expect(mockFormatResponse).toHaveBeenCalledWith(404, { message: "Password not found" });
+      await request({});
+
+      expect(mockFormatResponse).toHaveBeenCalledWith(403, { message: "Forbidden: Account is disabled" });
     });
   });
 

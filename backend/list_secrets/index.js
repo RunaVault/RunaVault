@@ -1,5 +1,5 @@
 import { DynamoDBClient, QueryCommand } from "@aws-sdk/client-dynamodb";
-import { verifyToken, formatResponse, getAuthToken } from "/opt/utils.js";
+import { verifyToken, formatResponse, getAuthToken, getCurrentGroups } from "/opt/utils.js";
 
 const dynamoDB = new DynamoDBClient({});
 const TABLE_PREFIX = process.env.TABLE_PREFIX || "RunaVault_";
@@ -49,11 +49,14 @@ export const handler = async (event) => {
     const decoded = await verifyToken(token);
 
     const userId = decoded.sub;
-    const userGroups = decoded["cognito:groups"] || [];
 
     if (!userId) {
       return formatResponse(400, { message: "Invalid token: Missing userId" });
     }
+
+    // Group access follows the caller's membership in Cognito now, not the token claim,
+    // so a user removed from a group or disabled stops seeing its secrets at once.
+    const userGroups = await getCurrentGroups(decoded);
 
     console.log(`Fetching secrets for user: ${userId}`);
 
@@ -150,6 +153,6 @@ export const handler = async (event) => {
     return formatResponse(200, { secrets: uniqueSecrets });
   } catch (error) {
     console.error("Error fetching secrets:", error);
-    return formatResponse(500, { message: error.message || "Internal Server Error" });
+    return formatResponse(error.statusCode || 500, { message: error.message || "Internal Server Error" });
   }
 };

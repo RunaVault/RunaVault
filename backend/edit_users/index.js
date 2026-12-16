@@ -1,5 +1,5 @@
 import { CognitoIdentityProviderClient, AdminDeleteUserCommand, AdminUpdateUserAttributesCommand, AdminResetUserPasswordCommand, AdminGetUserCommand, AdminCreateUserCommand } from "@aws-sdk/client-cognito-identity-provider";
-import { verifyToken, formatResponse, parseBody, getAuthToken } from "/opt/utils.js";
+import { verifyToken, formatResponse, parseBody, getAuthToken, requireAdmin } from "/opt/utils.js";
 
 const poolData = {
   userPoolId: process.env.USER_POOL_ID,
@@ -68,10 +68,7 @@ export const handler = async (event) => {
     const token = getAuthToken(event);
     const decodedToken = await verifyToken(token);
 
-    const userGroups = decodedToken["cognito:groups"] || [];
-    if (!userGroups.includes("Admin")) {
-      return formatResponse(403, { message: "Forbidden: Only Admin users can perform this action" });
-    }
+    await requireAdmin(decodedToken);
 
     const body = parseBody(event.body);
     if (!body.username) {
@@ -95,7 +92,7 @@ export const handler = async (event) => {
 
   } catch (error) {
     console.error("Error:", error.message);
-    const statusCode = error.message.includes("Unauthorized") ? 401 : 500;
+    const statusCode = error.statusCode || (error.message.includes("Unauthorized") ? 401 : 500);
     return formatResponse(statusCode, {
       message: error.message || "Internal Server Error"
     });

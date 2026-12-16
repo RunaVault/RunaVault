@@ -11,6 +11,15 @@ jest.mock('@aws-sdk/client-cognito-identity-provider', () => ({
 
 // Mock utils module
 jest.mock('/opt/utils.js', () => ({
+  // Same rule as the layer: Admin in the token, then (in the layer) in Cognito.
+  requireAdmin: jest.fn(async (decoded) => {
+    if (!(decoded?.['cognito:groups'] || []).includes('Admin')) {
+      const error = new Error('Forbidden: Only Admin users can perform this action');
+      error.statusCode = 403;
+      throw error;
+    }
+    return decoded['cognito:groups'];
+  }),
   __esModule: true,
   getAuthToken: jest.fn((event) => event.headers?.Authorization?.replace('Bearer ', '') || ''),
   verifyToken: jest.fn((token) => token ? {

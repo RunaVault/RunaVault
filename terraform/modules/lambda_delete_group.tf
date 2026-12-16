@@ -12,10 +12,26 @@ module "delete_group_function" {
       {
         Effect = "Allow"
         Action = [
-          "cognito-idp:DeleteGroup"
+          "cognito-idp:DeleteGroup",
+          "cognito-idp:AdminGetUser",
+          "cognito-idp:AdminListGroupsForUser"
         ]
         Resource = [
           "arn:aws:cognito-idp:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:userpool/${aws_cognito_user_pool.main.id}"
+        ]
+      },
+      {
+        # Remove the shares of the deleted group (shared_with_groups-index)
+        Effect = "Allow"
+        Action = [
+          "dynamodb:Query",
+          "dynamodb:PutItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:UpdateItem"
+        ]
+        Resource = [
+          "arn:aws:dynamodb:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:table/RunaVault_passwords",
+          "arn:aws:dynamodb:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:table/RunaVault_passwords/index/shared_with_groups-index"
         ]
       }
     ]

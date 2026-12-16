@@ -29,13 +29,26 @@ jest.mock('@aws-sdk/client-cognito-identity-provider', () => {
 
 // Mock utils module
 jest.mock('/opt/utils.js', () => ({
+  // Same rule as the layer: Admin in the token, then (in the layer) in Cognito.
+  requireAdmin: jest.fn(async (decoded) => {
+    if (!(decoded?.['cognito:groups'] || []).includes('Admin')) {
+      const error = new Error('Forbidden: Only Admin users can perform this action');
+      error.statusCode = 403;
+      throw error;
+    }
+    return decoded['cognito:groups'];
+  }),
   __esModule: true,
   getAuthToken: jest.fn((event) => event.headers?.Authorization?.replace('Bearer ', '') || ''),
   verifyToken: jest.fn((token) => {
     if (!token) return Promise.reject(new Error('Unauthorized'));
-    return Promise.resolve();
+    return Promise.resolve({ sub: 'admin1', 'cognito:groups': ['Admin'] });
   }),
-  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) }))
+  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) })),
+  getCurrentGroups: jest.fn(async (decoded) => decoded?.['cognito:groups'] || []),
+  ...(({ normalizeShareTargets, rolesForGroups, HttpError }) => ({ normalizeShareTargets, rolesForGroups, HttpError }))(
+    jest.requireActual('../layers/nodejs/utils.js')
+  )
 }), { virtual: true });
 
 // Set environment variables
@@ -171,6 +184,43 @@ describe('list_groups Lambda', () => {
 
     // Verify Cognito call
     expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('should return 403 for a user who is not in the Admin group', async () => {
+    utils.verifyToken.mockResolvedValueOnce({ sub: 'user1', 'cognito:groups': ['Users'] });
+
+    const response = await handler({ headers: { Authorization: 'Bearer valid-token' } });
+
+    expect(response.statusCode).toBe(403);
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  it('should return 403 for an admin token whose user is no longer an Admin', async () => {
+    const forbidden = Object.assign(new Error('Forbidden: Only Admin users can perform this action'), { statusCode: 403 });
+    utils.requireAdmin.mockRejectedValueOnce(forbidden);
+
+    const response = await handler({ headers: { Authorization: 'Bearer valid-token' } });
+
+    expect(response.statusCode).toBe(403);
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  it('should return 429 when Cognito throttles the membership check', async () => {
+    const throttled = Object.assign(new Error('Too many requests. Try again in a moment'), { statusCode: 429 });
+    utils.requireAdmin.mockRejectedValueOnce(throttled);
+
+    const response = await handler({ headers: { Authorization: 'Bearer valid-token' } });
+
+    expect(response.statusCode).toBe(429);
+  });
+
+  it('should return 403 for a user with no groups', async () => {
+    utils.verifyToken.mockResolvedValueOnce({ sub: 'user1' });
+
+    const response = await handler({ headers: { Authorization: 'Bearer valid-token' } });
+
+    expect(response.statusCode).toBe(403);
+    expect(mockSend).not.toHaveBeenCalled();
   });
 
   it('should return 401 for unauthorized access', async () => {

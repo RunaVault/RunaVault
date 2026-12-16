@@ -21,6 +21,17 @@ module "create_secret_function" {
         Resource = [
           "arn:aws:dynamodb:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:table/RunaVault_passwords",
         ]
+      },
+      {
+        # Group access follows current Cognito membership, not the token claim
+        Effect = "Allow"
+        Action = [
+          "cognito-idp:AdminGetUser",
+          "cognito-idp:AdminListGroupsForUser"
+        ]
+        Resource = [
+          "arn:aws:cognito-idp:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:userpool/${aws_cognito_user_pool.main.id}"
+        ]
       }
     ]
   })

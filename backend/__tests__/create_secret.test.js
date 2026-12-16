@@ -21,7 +21,11 @@ jest.mock('/opt/utils.js', () => ({
   getAuthToken: jest.fn((event) => event.headers?.Authorization?.replace('Bearer ', '') || ''),
   verifyToken: jest.fn((token) => Promise.resolve({ sub: 'user1' })),
   parseBody: jest.fn((body) => JSON.parse(body)),
-  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) }))
+  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) })),
+  getCurrentGroups: jest.fn(async (decoded) => decoded?.['cognito:groups'] || []),
+  ...(({ normalizeShareTargets, rolesForGroups, HttpError }) => ({ normalizeShareTargets, rolesForGroups, HttpError }))(
+    jest.requireActual('../layers/nodejs/utils.js')
+  )
 }), { virtual: true });
 
 let handler;
@@ -139,8 +143,8 @@ describe('create_secret Lambda', () => {
         username: 'testuser',
         password: 'securepassword',
         sharedWith: { 
-          users: [], 
-          groups: ['admin'],
+          users: ['user2'], 
+          groups: [],
           roles: {} 
         }
       })
@@ -152,6 +156,119 @@ describe('create_secret Lambda', () => {
   });
 
   // New test for authentication error
+  test('rejects # in site or subdirectory, which would break the item key', async () => {
+    for (const extra of [{ site: 'a#b' }, { site: 'x#group:team' }, { subdirectory: 'work#pw' }]) {
+      const result = await handler({
+        headers: { Authorization: 'Bearer test-token' },
+        body: JSON.stringify({ site: 'example.com', username: 'u', password: 'p', ...extra }),
+      });
+      expect(result.statusCode).toBe(400);
+      expect(JSON.parse(result.body).message).toBe("site and subdirectory cannot contain '#'");
+    }
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  describe('share targets', () => {
+    const createEvent = (sharedWith, extra = {}) => ({
+      headers: { Authorization: 'Bearer test-token' },
+      body: JSON.stringify({ site: 'example.com', username: 'u', password: 'p', sharedWith, ...extra }),
+    });
+    const storeItem = () => {
+      mockSend.mockImplementation((command) => {
+        if (command.params?.Key) {
+          return Promise.resolve({ Item: {
+            site: { S: 'example.com#id' }, username: { S: 'u' }, password: { S: 'p' },
+            encrypted: { BOOL: true }, shared_with_roles: { M: {} }, subdirectory: { S: 'default' },
+            notes: { S: '' }, tags: { SS: ['NONE'] }, favorite: { BOOL: false },
+            version: { N: '1' }, last_modified: { S: 'now' }, password_id: { S: 'id' },
+          } });
+        }
+        return Promise.resolve({});
+      });
+    };
+    const groupPuts = () => PutItemCommand.mock.calls
+      .map(([params]) => params.Item.shared_with_groups.S);
+
+    test('shares into a group the user belongs to, and drops roles of other groups', async () => {
+      utils.verifyToken.mockResolvedValueOnce({ sub: 'user1', username: 'user1', 'cognito:groups': ['team'] });
+      storeItem();
+
+      const result = await handler(createEvent({
+        users: [], groups: ['team'], roles: { team: 'editor', other: 'editor' },
+      }));
+
+      expect(result.statusCode).toBe(200);
+      expect(utils.getCurrentGroups).toHaveBeenCalled();
+      expect(groupPuts()).toContain('team');
+      expect(PutItemCommand.mock.calls[0][0].Item.shared_with_roles.M).toEqual({ team: { S: 'editor' } });
+    });
+
+    test('refuses a group the user does not belong to', async () => {
+      utils.verifyToken.mockResolvedValueOnce({ sub: 'user1', username: 'user1', 'cognito:groups': ['team'] });
+
+      const result = await handler(createEvent({ users: [], groups: ['Admin'], roles: {} }));
+
+      expect(result.statusCode).toBe(403);
+      expect(JSON.parse(result.body).message).toContain('Admin');
+      expect(PutItemCommand).not.toHaveBeenCalled();
+    });
+
+    test('uses current membership, not the group claim of the token', async () => {
+      utils.verifyToken.mockResolvedValueOnce({ sub: 'user1', username: 'user1', 'cognito:groups': ['team'] });
+      utils.getCurrentGroups.mockResolvedValueOnce([]);
+
+      const result = await handler(createEvent({ users: [], groups: ['team'], roles: {} }));
+
+      expect(result.statusCode).toBe(403);
+      expect(PutItemCommand).not.toHaveBeenCalled();
+    });
+
+    test('refuses more than 50 share targets', async () => {
+      const users = Array.from({ length: 51 }, (_, i) => `user-${i}`);
+
+      const result = await handler(createEvent({ users, groups: [], roles: {} }));
+
+      expect(result.statusCode).toBe(400);
+      expect(PutItemCommand).not.toHaveBeenCalled();
+    });
+
+    test('writes one item for a user named twice', async () => {
+      storeItem();
+
+      await handler(createEvent({ users: ['user2', 'user2'], groups: [], roles: {} }));
+
+      const userPuts = PutItemCommand.mock.calls.map(([params]) => params.Item.shared_with_users.S);
+      expect(userPuts.filter((user) => user === 'user2')).toHaveLength(1);
+    });
+
+    test('refuses a role that is not viewer or editor', async () => {
+      utils.verifyToken.mockResolvedValueOnce({ sub: 'user1', username: 'user1', 'cognito:groups': ['team'] });
+
+      const result = await handler(createEvent({ users: [], groups: ['team'], roles: { team: 'owner' } }));
+
+      expect(result.statusCode).toBe(400);
+    });
+
+    test('refuses non-string targets and the reserved NONE name', async () => {
+      expect((await handler(createEvent({ users: [{ id: 1 }], groups: [] }))).statusCode).toBe(400);
+      expect((await handler(createEvent({ users: ['NONE'], groups: [] }))).statusCode).toBe(400);
+      expect((await handler(createEvent({ users: 'user2', groups: [] }))).statusCode).toBe(400);
+      expect(PutItemCommand).not.toHaveBeenCalled();
+    });
+
+    test('refuses oversized fields and duplicate tags are merged', async () => {
+      expect((await handler(createEvent(undefined, { username: 'x'.repeat(513) }))).statusCode).toBe(400);
+      expect((await handler(createEvent(undefined, { password: 'x'.repeat(100_001) }))).statusCode).toBe(400);
+      expect((await handler(createEvent(undefined, { tags: Array.from({ length: 51 }, (_, i) => `t${i}`) }))).statusCode).toBe(400);
+      expect((await handler(createEvent(undefined, { favorite: 'yes' }))).statusCode).toBe(400);
+      expect(PutItemCommand).not.toHaveBeenCalled();
+
+      storeItem();
+      await handler(createEvent(undefined, { tags: ['a', 'a', 'b'] }));
+      expect(PutItemCommand.mock.calls[0][0].Item.tags.SS).toEqual(['a', 'b']);
+    });
+  });
+
   test('should return 401 for unauthorized access', async () => {
     // Mock verifyToken to reject with Unauthorized error
     utils.verifyToken.mockImplementationOnce(() => {

@@ -36,17 +36,30 @@ jest.mock('@aws-sdk/client-cognito-identity-provider', () => {
 
 // Mock utils module
 jest.mock('/opt/utils.js', () => ({
+  // Same rule as the layer: Admin in the token, then (in the layer) in Cognito.
+  requireAdmin: jest.fn(async (decoded) => {
+    if (!(decoded?.['cognito:groups'] || []).includes('Admin')) {
+      const error = new Error('Forbidden: Only Admin users can perform this action');
+      error.statusCode = 403;
+      throw error;
+    }
+    return decoded['cognito:groups'];
+  }),
   __esModule: true,
   getAuthToken: jest.fn((event) => event.headers?.Authorization?.replace('Bearer ', '') || ''),
   verifyToken: jest.fn((token) => {
     if (!token) return Promise.reject(new Error('Unauthorized'));
     return Promise.resolve({
       sub: 'user1',
-      'cognito:groups': ['group1', 'group2']
+      'cognito:groups': ['Admin', 'group2']
     });
   }),
   parseBody: jest.fn((body) => JSON.parse(body || '{}')),
-  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) }))
+  formatResponse: jest.fn((status, body) => ({ statusCode: status, body: JSON.stringify(body) })),
+  getCurrentGroups: jest.fn(async (decoded) => decoded?.['cognito:groups'] || []),
+  ...(({ normalizeShareTargets, rolesForGroups, HttpError }) => ({ normalizeShareTargets, rolesForGroups, HttpError }))(
+    jest.requireActual('../layers/nodejs/utils.js')
+  )
 }), { virtual: true });
 
 // Set environment variables
@@ -421,6 +434,30 @@ describe('list_user_groups Lambda', () => {
     });
 
     // Verify no Cognito calls
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  it('should return 403 when a non-admin lists all users', async () => {
+    utils.verifyToken.mockResolvedValueOnce({ sub: 'user1', 'cognito:groups': ['group1'] });
+
+    const response = await handler({
+      headers: { Authorization: 'Bearer valid-token' },
+      queryStringParameters: { listAllUsers: 'true' },
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  it("should return 403 when a non-admin asks for another user's groups", async () => {
+    utils.verifyToken.mockResolvedValueOnce({ sub: 'user1' });
+
+    const response = await handler({
+      headers: { Authorization: 'Bearer valid-token' },
+      queryStringParameters: { username: 'someone-else' },
+    });
+
+    expect(response.statusCode).toBe(403);
     expect(mockSend).not.toHaveBeenCalled();
   });
 
