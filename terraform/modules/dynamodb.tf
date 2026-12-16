@@ -30,7 +30,7 @@ resource "aws_dynamodb_table" "passwords" { #tfsec:ignore:aws-dynamodb-table-cus
 
   # Global Secondary Index (GSI) for group-based access
   global_secondary_index {
-    name            = "shared_with_groups-index"
+    name = "shared_with_groups-index"
     key_schema {
       attribute_name = "shared_with_groups"
       key_type       = "HASH"
@@ -40,7 +40,7 @@ resource "aws_dynamodb_table" "passwords" { #tfsec:ignore:aws-dynamodb-table-cus
 
   # Global Secondary Index (GSI) for user-based access
   global_secondary_index {
-    name            = "shared_with_users-index"
+    name = "shared_with_users-index"
     key_schema {
       attribute_name = "shared_with_users"
       key_type       = "HASH"
